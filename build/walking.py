@@ -5,8 +5,11 @@ metres one would rather walk than cross there: they stand for the risk of the pl
 wait, not for time. How long a walk takes only depends on its real length.
 
 Kinds of an edge (`kind` in the street tiles):
-  0 for people on foot   1 steps   2 platform   3 road with a sidewalk   4 quiet road, sidewalk unknown
+  0 for people on foot   1 steps   2 platform   3 quiet road with a sidewalk   4 quiet road, sidewalk unknown
   5 busy road, sidewalk unknown   6 road without a sidewalk, or whose sidewalk is a way of its own
+  7 busy road with a sidewalk
+A sidewalk that is only a tag of its road costs a little more than one that is a way of its own: where
+both lead on, the walk stays on the way for people.
 Crossing at an end of an edge (`ca`, `cb`): type + 8 * level + 64 * island; 0 for none
   type   1 signals   2 marked (zebra)   3 unmarked crossing place   4 no crossing known here
          5 railway   6 tram
@@ -14,9 +17,9 @@ Crossing at an end of an edge (`ca`, `cb`): type + 8 * level + 64 * island; 0 fo
   island 1 if there is a refuge in the middle
 A crossing has the road's node in its middle: each edge on its way through counts half of it.
 """
-WAY, STEPS, PLATFORM, SIDEWALK, QUIET, BUSY, BARE = range(7)
+WAY, STEPS, PLATFORM, SIDEWALK, QUIET, BUSY, BARE, BUSY_SIDEWALK = range(8)
 SIGNALS, MARKED, UNMARKED, UNKNOWN, RAIL, TRAM = range(1, 7)
-KINDS = [1.0, 1.0, 1.0, 1.05, 1.1, 1.3, 1.6]
+KINDS = [1.0, 1.0, 1.0, 1.1, 1.15, 1.4, 2.0, 1.25]
 
 QUIET_ROADS = {"residential", "service", "unclassified", "track", "road"}
 LEVEL = {**{h: 1 for h in QUIET_ROADS}, "tertiary": 2, "secondary": 3, "primary": 4, "trunk": 4, "motorway": 4}
@@ -53,7 +56,7 @@ def way(tags, steps, platform):
         return WAY, 0
     side = {tags[k] for k in SIDES if k in tags}
     if side & {"both", "left", "right", "yes"}:
-        return SIDEWALK, level
+        return (SIDEWALK if level == 1 else BUSY_SIDEWALK), level
     if "separate" in side or (level > 1 and side & {"no", "none"}) or tags.get("foot") == "use_sidepath":
         return BARE, level
     return (QUIET if level == 1 else BUSY), level
