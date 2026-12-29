@@ -10,10 +10,12 @@
    (tilefile.py). A tile only depends on the streets in it: it stays the same over builds until they
    change. An edge is in the tiles of both of its ends. Coordinates count in `unit` 1e-6 degrees, and
    a node is known by its place, so tiles join where nodes have the same place.
-     nlat, nlon; ea, eb (eb - ea) into the nodes; kind (0 way, 1 steps, 2 platform)
+     nlat, nlon; ea, eb (eb - ea) into the nodes; kind, ca, cb: kind of way and crossings at its ends
+     (walking.py)
      gn, glat, glon: points between the two ends (count; each as the difference to the one before,
      the first to node ea)
-3. Walks along the streets between stops at most FOOT_MAX m apart. Stops of one station that no street
+3. Walks along the streets between stops at most FOOT_MAX m apart, by the way people prefer
+   (walking.py). Stops of one station that no street
    connects count as DETOUR times the straight distance.
    work/cell/<i>_<j>.f: walks from the stops of buses and trams there to later stops and to trains;
    work/rail/<i>_<j>.f: walks from train to train.
@@ -31,6 +33,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grid  # noqa: E402
 import tilefile  # noqa: E402
+import walking  # noqa: E402
 
 MIN_COMPONENT = 50
 SNAP_MAX = 250.0
@@ -39,7 +42,6 @@ DETOUR = 1.3
 SIMPLIFY = 2.0
 MARGIN = (0.03, 0.045)  # degrees of streets read around the block
 UNIT = 5  # 1e-6 degrees: about half a metre
-WAY, STEPS, PLATFORM = 0, 1, 2
 MAX_DOORS = 40  # an area with more entrances only gets the ways straight across
 R = 6371008.8
 
@@ -105,15 +107,20 @@ def simplify(pts, tol):
 
 
 def read_ways(pbf, bbox):
+    """[((kind, level), points, is an area)] of the walkable ways, and where roads are crossed."""
     import osmium
     s, w, n, e = bbox
-    ways = []
+    ways, roads, crossings = [], [], walking.Crossings()
     fp = osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.KeyFilter("highway", "railway", "public_transport"))
     for o in fp:
+        if o.is_node():
+            crossings.node(o.id, o.tags)
         if not o.is_way():
             continue
         tags = {t.k: t.v for t in o.tags}
-        if not walkable(tags):
+        level = walking.LEVEL.get(tags.get("highway"), 0)
+        walk = walkable(tags)
+        if not walk and not level:
             continue
         pts = []
         for nd in o.nodes:
@@ -122,11 +129,18 @@ def read_ways(pbf, bbox):
             pts.append((nd.ref, nd.location.lat, nd.location.lon))
         if len(pts) < 2 or not any(s <= p[1] <= n and w <= p[2] <= e for p in pts):
             continue
+        if level:
+            roads.append((pts, level))
+        else:
+            crossings.across([p[0] for p in pts], tags)
+        if not walk:
+            continue
         platform = "platform" in (tags.get("railway"), tags.get("public_transport"), tags.get("highway"))
-        kind = STEPS if tags.get("highway") == "steps" else PLATFORM if platform else WAY
         closed = len(pts) > 3 and pts[0][0] == pts[-1][0]
-        ways.append((kind, pts, closed and (platform or tags.get("area") == "yes")))
-    return ways
+        ways.append((walking.way(tags, tags.get("highway") == "steps", platform), pts, closed and (platform or tags.get("area") == "yes")))
+    for pts, level in roads:
+        crossings.road(pts, level, dist)
+    return ways, crossings
 
 
 def cross_areas(ways):
@@ -208,8 +222,8 @@ def cross_areas(ways):
     return out + extra
 
 
-def junctions(ways):
-    """Nodes (lat, lon) and edges (a, b, length, kind, points) of the ways."""
+def junctions(ways, crossings):
+    """Nodes (lat, lon) and edges (a, b, length, kind, points, crossing at a, at b) of the ways."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
     use = defaultdict(int)
@@ -224,15 +238,16 @@ def junctions(ways):
             nodes.append((lat, lon))
         return node_of[ref]
 
-    for kind, pts in ways:
+    for (kind, level), pts in ways:
         start = 0
+        over = [crossings.of(p[0], level) for p in pts]
         for i in range(1, len(pts)):
-            if use[pts[i][0]] >= 2 or i == len(pts) - 1:
+            if use[pts[i][0]] >= 2 or over[i] or i == len(pts) - 1:
                 seg = pts[start:i + 1]
                 a, b = node(*seg[0]), node(*seg[-1])
                 length = sum(dist(*p[1:], *q[1:]) for p, q in zip(seg, seg[1:]))
                 if length > 0:
-                    edges.append((a, b, length, kind, simplify([p[1:] for p in seg], SIMPLIFY)))
+                    edges.append((a, b, length, kind, simplify([p[1:] for p in seg], SIMPLIFY), over[start], over[i]))
                 start = i
     if not edges:
         return [], []
@@ -257,19 +272,21 @@ def write_tiles(nodes, edges, wanted, folder):
     for (i, j), mine in tiles.items():
         shapes = set()  # by place: ways drawn twice are one
         for n in mine:
-            a, b, _, kind, pts = edges[n]
+            a, b, _, kind, pts, ca, cb = edges[n]
             g = (at[a], *(q(p) for p in pts[1:-1]), at[b])
             g = tuple(p for k, p in enumerate(g) if k == 0 or p != g[k - 1])
             if len(g) > 1:
-                shapes.add((min(g, g[::-1]), kind))
-        order = sorted({p for g, _ in shapes for p in (g[0], g[-1])}, key=lambda p: (p[0] // 50, p[1], p[0]))
+                shapes.add(min((g, kind, ca, cb), (g[::-1], kind, cb, ca)))
+        order = sorted({p for g, *_ in shapes for p in (g[0], g[-1])}, key=lambda p: (p[0] // 50, p[1], p[0]))
         no = {p: k for k, p in enumerate(order)}
-        es = sorted(((no[g[0]], no[g[-1]], kind, g) if no[g[0]] <= no[g[-1]] else (no[g[-1]], no[g[0]], kind, g[::-1])) for g, kind in shapes)
+        es = sorted((no[g[0]], no[g[-1]], kind, g, ca, cb) if no[g[0]] <= no[g[-1]] else (no[g[-1]], no[g[0]], kind, g[::-1], cb, ca)
+                    for g, kind, ca, cb in shapes)
         if not es:
             continue
         blob = tilefile.pack({
             "nlat": ("d", [p[0] for p in order]), "nlon": ("d", [p[1] for p in order]),
             "ea": ("d", [e[0] for e in es]), "eb": ("v", [e[1] - e[0] for e in es]), "kind": ("b", [e[2] for e in es]),
+            "ca": ("b", [e[4] for e in es]), "cb": ("b", [e[5] for e in es]),
             "gn": ("v", [len(e[3]) - 2 for e in es]),
             "glat": ("v", [y[0] - x[0] for e in es for x, y in zip(e[3], e[3][1:-1])]),
             "glon": ("v", [y[1] - x[1] for e in es for x, y in zip(e[3], e[3][1:-1])])}, unit=UNIT)
@@ -280,7 +297,8 @@ def write_tiles(nodes, edges, wanted, folder):
 
 
 def cut(nodes, edges, stops):
-    """The graph with the stops [(number, lat, lon)] as nodes: (neighbours per node, node per stop)."""
+    """The graph with the stops [(number, lat, lon)] as nodes: (neighbours per node, node per stop).
+    A neighbour is (node, length, what the way there counts for)."""
     cell = 0.0025
     cells = defaultdict(list)
     for ei, e in enumerate(edges):
@@ -312,18 +330,22 @@ def cut(nodes, edges, stops):
     adj = [[] for _ in nodes]
     node = {}
 
-    def link(a, b, w):
-        adj[a].append((b, w))
-        adj[b].append((a, w))
+    penalty = {0: 0.0, **walking.penalties()}
 
-    for ei, (a, b, length, *_r) in enumerate(edges):
-        last, off = a, 0.0
+    def link(a, b, length, cost):
+        adj[a].append((b, length, cost))
+        adj[b].append((a, length, cost))
+
+    for ei, (a, b, length, kind, _pts, ca, cb) in enumerate(edges):
+        last, off, more, factor = a, 0.0, penalty[ca] / 2, walking.KINDS[kind]
         for along, no, d in sorted(cuts.get(ei, ())):
             adj.append([])
-            link(last, len(adj) - 1, max(0.0, along - off))
+            d = max(0.0, along - off)
+            link(last, len(adj) - 1, d, d * factor + more)
             node[no] = last = len(adj) - 1
-            off = along
-        link(last, b, max(0.0, length - off))
+            off, more = along, 0.0
+        d = max(0.0, length - off)
+        link(last, b, d, d * factor + more + penalty[cb] / 2)
     return adj, node
 
 
@@ -334,19 +356,19 @@ def footpaths(adj, node, sources):
     for no in sources:
         if no not in node:
             continue
-        best, heap = {node[no]: 0.0}, [(0.0, node[no])]
+        best, heap = {node[no]: 0.0}, [(0.0, 0.0, node[no])]
         while heap:
-            d, u = heapq.heappop(heap)
-            if d > best[u]:
+            c, d, u = heapq.heappop(heap)
+            if c > best[u]:
                 continue
             for other in at.get(u, ()):
                 if other != no:
                     yield no, other, d
-            for v, w in adj[u]:
-                w += d
-                if w <= FOOT_MAX and w < best.get(v, 1e18):
+            for v, length, cost in adj[u]:
+                w = c + cost
+                if d + length <= FOOT_MAX and w < best.get(v, 1e18):
                     best[v] = w
-                    heapq.heappush(heap, (w, v))
+                    heapq.heappush(heap, (w, d + length, v))
 
 
 def main():
@@ -362,10 +384,11 @@ def main():
     wanted = {(i + a, j + b) for i, j in zip(*(x.tolist() for x in grid.tiles(lat[near], lon[near], grid.STREET))) for a in (-1, 0, 1) for b in (-1, 0, 1)}
     wanted = {t for t in wanted if block(t, grid.STREET)}
 
-    ways = cross_areas(read_ways(pbf, box))
-    nodes, edges = junctions(ways)
+    ways, crossings = read_ways(pbf, box)
+    ways = cross_areas(ways)
+    nodes, edges = junctions(ways, crossings)
     log(f"block {bi}/{bj}: {len(near)} stops, {len(ways)} ways, {len(nodes)} junctions, {len(edges)} edges")
-    del ways
+    del ways, crossings
     log("street tiles: {}, {:.1f} MB".format(*(lambda n, b: (n, b / 1e6))(*write_tiles(nodes, edges, wanted, os.path.join(work, "street")))))
 
     off, stops, rail_pat = net["pat_off"], net["pat_stops"], net["pat_rail"]

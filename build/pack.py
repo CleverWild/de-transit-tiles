@@ -3,7 +3,8 @@
 
     python build/pack.py work/ site/
 
-  index.json                     version, days, sizes and lists of the tiles that exist
+  index.json                     version, days, sizes and lists of the tiles that exist;
+                                 walk: what kinds of ways and crossings count for (walking.py)
   <version>/cell/<i>_<j>.bin     timetable + walks between stops + the street tiles of the cell:
                                  si, sj (tile), sh (4 bytes each: what the tile's address ends with)
   <version>/rail/<i>_<j>.bin     timetable + walks of trains
@@ -21,6 +22,7 @@ from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grid  # noqa: E402
 import tilefile  # noqa: E402
+import walking  # noqa: E402
 
 
 def main():
@@ -69,6 +71,7 @@ def main():
             f.write(blob)
     index = {"version": v, "day0": meta["day0"], "ndays": meta["ndays"], "svc_bytes": meta["svc_bytes"],
              "size": {"cell": grid.CELL, "rail": grid.RAIL, "street": grid.STREET},
+             "walk": {"kinds": walking.KINDS, "crossings": walking.penalties()},
              **{k: {str(i): js for i, js in t.items()} for k, t in lists.items()},
              "attribution": "Fahrplan: gtfs.de / DELFI, CC BY-SA 4.0. Straßen, Linienverlauf: © OpenStreetMap-Mitwirkende, ODbL"}
     with open(os.path.join(site, "index.json"), "w") as f:
