@@ -4,10 +4,15 @@ A walk is chosen by its length weighted with KINDS plus a penalty per crossing. 
 metres one would rather walk than cross there: they stand for the risk of the place and of having to
 wait, not for time. How long a walk takes only depends on its real length.
 
+The tiles only say what is there; a planner may weigh it differently without new tiles. The weights here
+are for the walks between stops and the default in index.json (`walk`; `codes` counts up when the codes
+change their meaning).
+
 Kinds of an edge (`kind` in the street tiles):
-  0 for people on foot   1 steps   2 platform   3 quiet road with a sidewalk   4 quiet road, sidewalk unknown
-  5 busy road, sidewalk unknown   6 road without a sidewalk, or whose sidewalk is a way of its own
-  7 busy road with a sidewalk
+  0 for people on foot   1 steps   2 platform   3 cycleway not signed for people on foot
+  4 + 4 * (level - 1) + sidewalk   a road
+     level     1 quiet   2 tertiary   3 secondary   4 primary and larger
+     sidewalk  0 has one   1 unknown   2 has none   3 is a way of its own next to the road
 A sidewalk that is only a tag of its road costs a little more than one that is a way of its own: where
 both lead on, the walk stays on the way for people.
 Crossing at an end of an edge (`ca`, `cb`): type + 8 * level + 64 * island; 0 for none
@@ -17,9 +22,15 @@ Crossing at an end of an edge (`ca`, `cb`): type + 8 * level + 64 * island; 0 fo
   island 1 if there is a refuge in the middle
 A crossing has the road's node in its middle: each edge on its way through counts half of it.
 """
-WAY, STEPS, PLATFORM, SIDEWALK, QUIET, BUSY, BARE, BUSY_SIDEWALK = range(8)
+CODES = 2
+WAY, STEPS, PLATFORM, CYCLEWAY, ROAD = range(5)
+SIDEWALK, UNSAID, NONE, SEPARATE = range(4)
 SIGNALS, MARKED, UNMARKED, UNKNOWN, RAIL, TRAM = range(1, 7)
-KINDS = [1.0, 1.0, 1.0, 1.1, 1.15, 1.4, 2.0, 1.25]
+KINDS = [1.0, 1.0, 1.0, 1.15,
+         1.1, 1.15, 1.15, 2.0,
+         1.25, 1.4, 2.0, 2.0,
+         1.25, 1.4, 2.0, 2.0,
+         1.25, 1.4, 2.0, 2.0]
 
 QUIET_ROADS = {"residential", "service", "unclassified", "track", "road"}
 LEVEL = {**{h: 1 for h in QUIET_ROADS}, "tertiary": 2, "secondary": 3, "primary": 4, "trunk": 4, "motorway": 4}
@@ -50,16 +61,18 @@ def way(tags, steps, platform):
     if steps or platform:
         return STEPS if steps else PLATFORM, 0
     if hw == "cycleway":
-        return (WAY if tags.get("foot") in ("yes", "designated", "permissive") else QUIET), 0
+        return (WAY if tags.get("foot") in ("yes", "designated", "permissive") else CYCLEWAY), 0
     level = LEVEL.get(hw, 0)
     if not level:
         return WAY, 0
     side = {tags[k] for k in SIDES if k in tags}
     if side & {"both", "left", "right", "yes"}:
-        return (SIDEWALK if level == 1 else BUSY_SIDEWALK), level
-    if "separate" in side or (level > 1 and side & {"no", "none"}) or tags.get("foot") == "use_sidepath":
-        return BARE, level
-    return (QUIET if level == 1 else BUSY), level
+        walk = SIDEWALK
+    elif "separate" in side or tags.get("foot") == "use_sidepath":
+        walk = SEPARATE
+    else:
+        walk = NONE if side & {"no", "none"} else UNSAID
+    return ROAD + 4 * (level - 1) + walk, level
 
 
 def crossing(tags):

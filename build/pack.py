@@ -71,7 +71,7 @@ def main():
             f.write(blob)
     index = {"version": v, "day0": meta["day0"], "ndays": meta["ndays"], "svc_bytes": meta["svc_bytes"],
              "size": {"cell": grid.CELL, "rail": grid.RAIL, "street": grid.STREET},
-             "walk": {"kinds": walking.KINDS, "crossings": walking.penalties()},
+             "walk": {"codes": walking.CODES, "kinds": walking.KINDS, "crossings": walking.penalties()},
              **{k: {str(i): js for i, js in t.items()} for k, t in lists.items()},
              "attribution": "Fahrplan: gtfs.de / DELFI, CC BY-SA 4.0. Straßen, Linienverlauf: © OpenStreetMap-Mitwirkende, ODbL"}
     with open(os.path.join(site, "index.json"), "w") as f:

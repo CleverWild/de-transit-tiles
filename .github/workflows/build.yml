@@ -1,4 +1,5 @@
 # Builds the tiles for all of Germany and publishes them with GitHub Pages.
+#   earlier looks for a cut that can be used again: from the same code, at most a week old
 #   cut     timetable tiles; the map of Germany, reduced to streets, tracks and stops, cut into blocks
 #   block   per block: street tiles, walks between stops, ways of buses and trams
 #   trains  ways of the trains, over the whole country at once
@@ -15,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  actions: read  # artifacts of earlier runs
 
 defaults:
   run:
@@ -24,12 +26,44 @@ concurrency:
   group: build
   cancel-in-progress: true
 
+env:
+  GH_TOKEN: ${{ github.token }}
+
 jobs:
+  earlier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      run: ${{ steps.find.outputs.run }}
+      blocks: ${{ steps.find.outputs.blocks }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: key
+        run: echo "key=$(cat build/{cut.sh,timetable.py,blocks.py,grid.py,tilefile.py} | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - id: find
+        if: github.event_name != 'schedule'
+        env:
+          KEY: ${{ steps.key.outputs.key }}
+        run: |
+          # only from this repository's own main branch; with an hour left to use it
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=cut-$KEY&per_page=100" --jq '
+            [.artifacts[] | select(.expired | not) | select((.expires_at | fromdate) > now + 3600)
+             | select(.workflow_run.head_branch == "main" and .workflow_run.head_repository_id == .workflow_run.repository_id)]
+            | sort_by(.created_at) | last | .workflow_run.id // empty')
+          if [ -z "$run" ]; then echo "no cut to use again"; exit; fi
+          bash build/fetch.sh "$run" "cut-$KEY" earlier
+          echo "from run $run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "blocks=$(cat earlier/names.json)" >> "$GITHUB_OUTPUT"
+
   cut:
+    needs: earlier
+    if: needs.earlier.outputs.run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 90
     outputs:
-      blocks: ${{ steps.blocks.outputs.names }}
+      blocks: ${{ steps.cut.outputs.blocks }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -40,119 +74,173 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool >/dev/null
           pip install --quiet numpy pandas
           df -h / | tail -1
-      - name: Downloads
-        run: |
-          get() { curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors -o "$1" "$2"; }
-          get feed.zip https://download.gtfs.de/germany/free/latest.zip &
-          get germany.osm.pbf https://download.geofabrik.de/europe/germany-latest.osm.pbf & 
-          wait %1 && wait %2
-          ls -l feed.zip germany.osm.pbf
-      - name: Timetable
-        run: python build/timetable.py feed.zip work && rm feed.zip
-      - name: Streets, tracks and stops of the map
-        run: |
-          osmium tags-filter --no-progress -o part.osm.pbf germany.osm.pbf \
-            w/highway w/railway nw/public_transport n/highway=bus_stop \
-            r/route=bus,trolleybus,train,light_rail,subway,tram,monorail,funicular
-          rm germany.osm.pbf
-          # small numbers: the tables for cutting are as long as the highest number
-          osmium renumber --no-progress -o streets.osm.pbf part.osm.pbf && rm part.osm.pbf
-          osmium tags-filter --no-progress -o rail.osm.pbf streets.osm.pbf w/railway r/route=train,light_rail,subway,tram,monorail,funicular
-          ls -l ./*.pbf
-      - name: Blocks
-        id: blocks
-        run: python build/blocks.py work streets.osm.pbf blocks | tee -a names.json && echo "names=$(cat names.json)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
-        with: { name: net, path: work/net.npz, retention-days: 1 }
-      - uses: actions/upload-artifact@v4
-        with: { name: part-timetable, path: work, retention-days: 1 }
+      - id: cut
+        run: bash build/cut.sh && echo "blocks=$(cat names.json)" >> "$GITHUB_OUTPUT"
       # by rows of blocks, so that a block's job does not have to fetch the whole country
       - uses: actions/upload-artifact@v4
-        with: { name: map-47, path: "blocks/47_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+        with:
+          name: map-47
+          path: |
+            blocks/47_*.osm.pbf
+            work/net.npz
+          retention-days: 9
+          compression-level: 0
+          overwrite: true
       - uses: actions/upload-artifact@v4
-        with: { name: map-48, path: "blocks/48_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+        with:
+          name: map-48
+          path: |
+            blocks/48_*.osm.pbf
+            work/net.npz
+          retention-days: 9
+          compression-level: 0
+          overwrite: true
       - uses: actions/upload-artifact@v4
-        with: { name: map-49, path: "blocks/49_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+        with:
+          name: map-49
+          path: |
+            blocks/49_*.osm.pbf
+            work/net.npz
+          retention-days: 9
+          compression-level: 0
+          overwrite: true
       - uses: actions/upload-artifact@v4
-        with: { name: map-50, path: "blocks/50_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+        with:
+          name: map-50
+          path: |
+            blocks/50_*.osm.pbf
+            work/net.npz
+          retention-days: 9
+          compression-level: 0
+          overwrite: true
       - uses: actions/upload-artifact@v4
-        with: { name: map-51, path: "blocks/51_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+        with:
+          name: map-51
+          path: |
+            blocks/51_*.osm.pbf
+            work/net.npz
+          retention-days: 9
+          compression-level: 0
+          overwrite: true
       - uses: actions/upload-artifact@v4
-        with: { name: map-52, path: "blocks/52_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+        with:
+          name: map-52
+          path: |
+            blocks/52_*.osm.pbf
+            work/net.npz
+          retention-days: 9
+          compression-level: 0
+          overwrite: true
       - uses: actions/upload-artifact@v4
-        with: { name: map-53, path: "blocks/53_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+        with:
+          name: map-53
+          path: |
+            blocks/53_*.osm.pbf
+            work/net.npz
+          retention-days: 9
+          compression-level: 0
+          overwrite: true
       - uses: actions/upload-artifact@v4
-        with: { name: map-54, path: "blocks/54_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+        with:
+          name: map-54
+          path: |
+            blocks/54_*.osm.pbf
+            work/net.npz
+          retention-days: 9
+          compression-level: 0
+          overwrite: true
       - uses: actions/upload-artifact@v4
-        with: { name: map-55, path: "blocks/55_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+        with:
+          name: map-55
+          path: |
+            blocks/55_*.osm.pbf
+            work/net.npz
+          retention-days: 9
+          compression-level: 0
+          overwrite: true
       - uses: actions/upload-artifact@v4
-        with: { name: map-rail, path: rail.osm.pbf, retention-days: 1, compression-level: 0 }
+        with:
+          name: map-rail
+          path: |
+            rail.osm.pbf
+            work/net.npz
+          retention-days: 9
+          compression-level: 0
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        with: { name: timetable, path: work, retention-days: 9, overwrite: true }
+      # last: where it is, the others are, too
+      - uses: actions/upload-artifact@v4
+        with: { name: "cut-${{ needs.earlier.outputs.key }}", path: names.json, retention-days: 9, overwrite: true }
 
   block:
-    needs: cut
+    needs: [earlier, cut]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     strategy:
       matrix:
-        block: ${{ fromJSON(needs.cut.outputs.blocks) }}
+        block: ${{ fromJSON(needs.earlier.outputs.blocks || needs.cut.outputs.blocks) }}
+    env:
+      BLOCK: ${{ matrix.block }}
+      RUN: ${{ needs.earlier.outputs.run || github.run_id }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.13" }
-      - run: pip install --quiet numpy scipy osmium
-      - uses: actions/download-artifact@v4
-        with: { name: net, path: work }
-      - id: row
-        run: echo "row=${BLOCK%_*}" >> "$GITHUB_OUTPUT"
-        env:
-          BLOCK: ${{ matrix.block }}
-      - uses: actions/download-artifact@v4
-        with: { name: "map-${{ steps.row.outputs.row }}", path: blocks }
+      - name: Tools and map
+        run: |
+          pip install --quiet numpy scipy osmium & pip=$!
+          bash build/fetch.sh "$RUN" "map-${BLOCK%_*}" .
+          wait $pip
+          mv "blocks/$BLOCK.osm.pbf" map.osm.pbf && rm -r blocks
       - name: Streets, walks and lines
         run: |
-          mv "blocks/$BLOCK.osm.pbf" map.osm.pbf && rm -r blocks
           python build/shapes.py map.osm.pbf work "${BLOCK%_*}" "${BLOCK#*_}" > shapes.log 2>&1 & lines=$!
           python build/streets.py map.osm.pbf work "${BLOCK%_*}" "${BLOCK#*_}" && ok=0 || ok=1
           wait $lines || ok=1
-          tail -n 40 shapes.log; rm work/net.npz; exit $ok
-        env:
-          BLOCK: ${{ matrix.block }}
+          tail -n 40 shapes.log; rm work/net.npz; exit "$ok"
       - uses: actions/upload-artifact@v4
-        with: { name: "part-${{ matrix.block }}", path: work, retention-days: 1, if-no-files-found: ignore }
+        with: { name: "part-${{ matrix.block }}", path: work, retention-days: 1, if-no-files-found: ignore, overwrite: true }
 
   trains:
-    needs: cut
+    needs: [earlier, cut]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
+    env:
+      RUN: ${{ needs.earlier.outputs.run || github.run_id }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.13" }
-      - run: pip install --quiet numpy scipy osmium
-      - uses: actions/download-artifact@v4
-        with: { name: net, path: work }
-      - uses: actions/download-artifact@v4
-        with: { name: map-rail }
+      - run: pip install --quiet numpy scipy osmium && bash build/fetch.sh "$RUN" map-rail .
       - run: python build/shapes.py rail.osm.pbf work rail | tail -n 20 && rm work/net.npz
       - uses: actions/upload-artifact@v4
-        with: { name: part-trains, path: work, retention-days: 1 }
+        with: { name: part-trains, path: work, retention-days: 1, overwrite: true }
 
   publish:
-    needs: [block, trains]
+    needs: [earlier, cut, block, trains]
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
+      contents: read
+      actions: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      RUN: ${{ needs.earlier.outputs.run || github.run_id }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.13" }
-      - run: pip install --quiet numpy
+      - run: pip install --quiet numpy && bash build/fetch.sh "$RUN" timetable work
       - uses: actions/download-artifact@v4
+        timeout-minutes: 10
         with: { pattern: part-*, path: work, merge-multiple: true }
       - run: python build/pack.py work site
       - uses: actions/upload-pages-artifact@v3

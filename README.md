@@ -19,7 +19,12 @@ in [build/tilefile.py](build/tilefile.py), the contents in [build/pack.py](build
 Walks prefer sidewalks and safe crossings. The street tiles say what kind of way each street is and what
 kind of crossing (signals, marked, unmarked, none known; size of the road) is at its ends;
 [build/walking.py](build/walking.py) has the kinds and what they count for, also found under `walk` in
-`index.json`.
+`index.json`. A planner can weigh them differently without new tiles.
+
+## Build
+
+The map and the timetable are fetched and cut once a week ([build/cut.sh](build/cut.sh)). A change to the
+code starts from the last cut and takes a few minutes, unless it changes the cutting itself.
 
 ## Data
 
