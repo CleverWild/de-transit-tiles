@@ -1,0 +1,155 @@
+# Builds the tiles for all of Germany and publishes them with GitHub Pages.
+#   cut     timetable tiles; the map of Germany, reduced to streets, tracks and stops, cut into blocks
+#   block   per block: street tiles, walks between stops, ways of buses and trams
+#   trains  ways of the trains, over the whole country at once
+#   publish everything together
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths: [build/**, .github/workflows/build.yml]
+  schedule:
+    - cron: "43 3 * * 6"  # the feed is renewed weekly, in the night to Saturday
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      blocks: ${{ steps.blocks.outputs.names }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - name: Tools
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool >/dev/null
+          pip install --quiet numpy pandas
+          df -h / | tail -1
+      - name: Downloads
+        run: |
+          get() { curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors -o "$1" "$2"; }
+          get feed.zip https://download.gtfs.de/germany/free/latest.zip &
+          get germany.osm.pbf https://download.geofabrik.de/europe/germany-latest.osm.pbf & 
+          wait %1 && wait %2
+          ls -l feed.zip germany.osm.pbf
+      - name: Timetable
+        run: python build/timetable.py feed.zip work && rm feed.zip
+      - name: Streets, tracks and stops of the map
+        run: |
+          osmium tags-filter --no-progress -o streets.osm.pbf germany.osm.pbf \
+            w/highway w/railway nw/public_transport n/highway=bus_stop \
+            r/route=bus,trolleybus,train,light_rail,subway,tram,monorail,funicular
+          rm germany.osm.pbf
+          osmium tags-filter --no-progress -o rail.osm.pbf streets.osm.pbf w/railway r/route=train,light_rail,subway,tram,monorail,funicular
+          ls -l ./*.pbf
+      - name: Blocks
+        id: blocks
+        run: python build/blocks.py work streets.osm.pbf blocks | tee -a names.json && echo "names=$(cat names.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with: { name: net, path: work/net.npz, retention-days: 1 }
+      - uses: actions/upload-artifact@v4
+        with: { name: part-timetable, path: work, retention-days: 1 }
+      # by rows of blocks, so that a block's job does not have to fetch the whole country
+      - uses: actions/upload-artifact@v4
+        with: { name: map-47, path: "blocks/47_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: map-48, path: "blocks/48_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: map-49, path: "blocks/49_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: map-50, path: "blocks/50_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: map-51, path: "blocks/51_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: map-52, path: "blocks/52_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: map-53, path: "blocks/53_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: map-54, path: "blocks/54_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: map-55, path: "blocks/55_*.osm.pbf", retention-days: 1, compression-level: 0, if-no-files-found: ignore }
+      - uses: actions/upload-artifact@v4
+        with: { name: map-rail, path: rail.osm.pbf, retention-days: 1, compression-level: 0 }
+
+  block:
+    needs: cut
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      matrix:
+        block: ${{ fromJSON(needs.cut.outputs.blocks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: pip install --quiet numpy scipy osmium
+      - uses: actions/download-artifact@v4
+        with: { name: net, path: work }
+      - id: row
+        run: echo "row=${BLOCK%_*}" >> "$GITHUB_OUTPUT"
+        env:
+          BLOCK: ${{ matrix.block }}
+      - uses: actions/download-artifact@v4
+        with: { name: "map-${{ steps.row.outputs.row }}", path: blocks }
+      - name: Streets, walks and lines
+        run: |
+          mv "blocks/$BLOCK.osm.pbf" map.osm.pbf && rm -r blocks
+          python build/shapes.py map.osm.pbf work "${BLOCK%_*}" "${BLOCK#*_}" > shapes.log 2>&1 & lines=$!
+          python build/streets.py map.osm.pbf work "${BLOCK%_*}" "${BLOCK#*_}" && ok=0 || ok=1
+          wait $lines || ok=1
+          tail -n 40 shapes.log; rm work/net.npz; exit $ok
+        env:
+          BLOCK: ${{ matrix.block }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "part-${{ matrix.block }}", path: work, retention-days: 1, if-no-files-found: ignore }
+
+  trains:
+    needs: cut
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: pip install --quiet numpy scipy osmium
+      - uses: actions/download-artifact@v4
+        with: { name: net, path: work }
+      - uses: actions/download-artifact@v4
+        with: { name: map-rail }
+      - run: python build/shapes.py rail.osm.pbf work rail | tail -n 20 && rm work/net.npz
+      - uses: actions/upload-artifact@v4
+        with: { name: part-trains, path: work, retention-days: 1 }
+
+  publish:
+    needs: [block, trains]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: pip install --quiet numpy
+      - uses: actions/download-artifact@v4
+        with: { pattern: part-*, path: work, merge-multiple: true }
+      - run: python build/pack.py work site
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: site }
+      - uses: actions/deploy-pages@v4
+        id: deploy

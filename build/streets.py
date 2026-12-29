@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""Walkable streets of one block as tiles, and the walks between its stops, from OpenStreetMap (ODbL).
+
+    python build/streets.py block.osm.pbf work/ I J
+
+1. Ways people can walk on become a graph whose nodes are junctions and ends; each edge keeps its shape
+   (simplified to ~2 m). Platforms and squares are drawn as outlines; nobody walks around them, so
+   ways across are added (cross_areas). Pieces with fewer than MIN_COMPONENT junctions are dropped.
+2. Every street tile with a stop in it or next to it is written to work/street/<i>_<j>.bin
+   (tilefile.py). A tile only depends on the streets in it: it stays the same over builds until they
+   change. An edge is in the tiles of both of its ends. Coordinates count in `unit` 1e-6 degrees, and
+   a node is known by its place, so tiles join where nodes have the same place.
+     nlat, nlon; ea, eb (eb - ea) into the nodes; kind (0 way, 1 steps, 2 platform)
+     gn, glat, glon: points between the two ends (count; each as the difference to the one before,
+     the first to node ea)
+3. Walks along the streets between stops at most FOOT_MAX m apart. Stops of one station that no street
+   connects count as DETOUR times the straight distance.
+   work/cell/<i>_<j>.f: walks from the stops of buses and trams there to later stops and to trains;
+   work/rail/<i>_<j>.f: walks from train to train.
+     fa (stop number), fb (other stop - this stop), fl (m)
+"""
+import heapq
+import math
+import os
+import sys
+import time
+from collections import defaultdict
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import grid  # noqa: E402
+import tilefile  # noqa: E402
+
+MIN_COMPONENT = 50
+SNAP_MAX = 250.0
+FOOT_MAX = 1000.0
+DETOUR = 1.3
+SIMPLIFY = 2.0
+MARGIN = (0.03, 0.045)  # degrees of streets read around the block
+UNIT = 5  # 1e-6 degrees: about half a metre
+WAY, STEPS, PLATFORM = 0, 1, 2
+MAX_DOORS = 40  # an area with more entrances only gets the ways straight across
+R = 6371008.8
+
+WALK_HIGHWAYS = {
+    "footway", "path", "pedestrian", "living_street", "residential", "service", "unclassified", "track",
+    "steps", "cycleway", "bridleway", "road", "corridor", "platform", "tertiary", "tertiary_link",
+    "secondary", "secondary_link", "primary", "primary_link", "elevator", "crossing",
+}
+NO = {"no", "private"}
+YES = {"yes", "designated", "permissive", "destination", "official"}
+
+
+def walkable(tags):
+    hw = tags.get("highway")
+    foot = tags.get("foot")
+    if foot in NO:
+        return False
+    if tags.get("access") in NO and foot not in YES:
+        return False
+    if hw in WALK_HIGHWAYS:
+        return True
+    if hw in ("trunk", "trunk_link"):
+        return foot in YES or tags.get("sidewalk") in ("both", "left", "right", "yes", "separate")
+    if tags.get("railway") == "platform" or tags.get("public_transport") == "platform":
+        return True
+    return False
+
+
+def dist(lat1, lon1, lat2, lon2):
+    x = math.radians(lon2 - lon1) * math.cos(math.radians((lat1 + lat2) / 2))
+    y = math.radians(lat2 - lat1)
+    return R * math.hypot(x, y)
+
+
+def simplify(pts, tol):
+    """Douglas-Peucker on (lat, lon) points, tolerance in metres; keeps both ends."""
+    if len(pts) <= 2:
+        return pts
+    lat0 = math.radians(pts[0][0])
+    xy = [(math.radians(p[1]) * math.cos(lat0) * R, math.radians(p[0]) * R) for p in pts]
+    keep = [False] * len(pts)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(pts) - 1)]
+    while stack:
+        i, j = stack.pop()
+        (x1, y1), (x2, y2) = xy[i], xy[j]
+        dx, dy = x2 - x1, y2 - y1
+        L = dx * dx + dy * dy
+        best, bi = -1.0, -1
+        for k in range(i + 1, j):
+            px, py = xy[k]
+            if L == 0:
+                d = math.hypot(px - x1, py - y1)
+            else:
+                t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / L))
+                d = math.hypot(px - x1 - t * dx, py - y1 - t * dy)
+            if d > best:
+                best, bi = d, k
+        if best > tol:
+            keep[bi] = True
+            stack += [(i, bi), (bi, j)]
+    return [p for p, k in zip(pts, keep) if k]
+
+
+def read_ways(pbf, bbox):
+    import osmium
+    s, w, n, e = bbox
+    ways = []
+    fp = osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.KeyFilter("highway", "railway", "public_transport"))
+    for o in fp:
+        if not o.is_way():
+            continue
+        tags = {t.k: t.v for t in o.tags}
+        if not walkable(tags):
+            continue
+        pts = []
+        for nd in o.nodes:
+            if not nd.location.valid():
+                continue
+            pts.append((nd.ref, nd.location.lat, nd.location.lon))
+        if len(pts) < 2 or not any(s <= p[1] <= n and w <= p[2] <= e for p in pts):
+            continue
+        platform = "platform" in (tags.get("railway"), tags.get("public_transport"), tags.get("highway"))
+        kind = STEPS if tags.get("highway") == "steps" else PLATFORM if platform else WAY
+        closed = len(pts) > 3 and pts[0][0] == pts[-1][0]
+        ways.append((kind, pts, closed and (platform or tags.get("area") == "yes")))
+    return ways
+
+
+def cross_areas(ways):
+    """Ways across platforms and squares, which OSM draws as an outline: from every entrance (a node
+    shared with another way) straight to the opposite side, and to every other entrance in sight.
+    Without them a walk from the stairs to the far edge of a platform goes around its end."""
+    use = defaultdict(int)
+    for _, pts, _ in ways:
+        for ref in {p[0] for p in pts}:
+            use[ref] += 1
+    out, extra, fresh = [], [], 0
+    for kind, pts, area in ways:
+        out.append((kind, pts))
+        doors = [i for i in range(len(pts) - 1) if use[pts[i][0]] > 1] if area else []
+        if not doors:
+            continue
+        ky = math.radians(1) * R
+        kx = ky * math.cos(math.radians(pts[0][1]))
+        xy = [((p[2] - pts[0][2]) * kx, (p[1] - pts[0][1]) * ky) for p in pts]
+        n = len(xy) - 1
+        cum = [0.0]
+        for p, q in zip(xy, xy[1:]):
+            cum.append(cum[-1] + math.hypot(q[0] - p[0], q[1] - p[1]))
+
+        def inside(p, q):
+            """Does the straight line p-q stay in the area?"""
+            for f in (0.1, 0.3, 0.5, 0.7, 0.9):
+                x, y = p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])
+                odd = False
+                for (x1, y1), (x2, y2) in zip(xy, xy[1:]):
+                    if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+                        odd = not odd
+                if not odd:
+                    return False
+            side = lambda a, b, c: (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])  # noqa: E731
+            return not any(side(p, q, a) * side(p, q, b) < -1e-6 and side(a, b, p) * side(a, b, q) < -1e-6
+                           for a, b in zip(xy, xy[1:]))
+
+        def around(s, t):
+            d = abs(s - t)
+            return min(d, cum[-1] - d)
+
+        cuts = defaultdict(list)  # segment -> [(t, node)]
+        for i in doors:
+            p, best = xy[i], None
+            for k in range(n):
+                (x1, y1), (x2, y2) = xy[k], xy[k + 1]
+                dx, dy = x2 - x1, y2 - y1
+                l2 = dx * dx + dy * dy
+                t = max(0.0, min(1.0, ((p[0] - x1) * dx + (p[1] - y1) * dy) / l2)) if l2 else 0.0
+                q = (x1 + t * dx, y1 + t * dy)
+                d = math.hypot(q[0] - p[0], q[1] - p[1])
+                # the other side, not the same side a little further on
+                if d < 0.5 or (best and d >= best[0]) or around(cum[i], cum[k] + t * math.sqrt(l2)) < 3 * d:
+                    continue
+                if inside(p, q):
+                    best = (d, k, t)
+            if best:
+                _, k, t = best
+                if t in (0.0, 1.0):
+                    to = pts[k + int(t)]
+                else:
+                    fresh += 1
+                    a, b = pts[k], pts[k + 1]
+                    to = (-fresh, a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2]))
+                    cuts[k].append((t, to))
+                extra.append((kind, [pts[i], to]))
+        if len(doors) <= MAX_DOORS:
+            for x, i in enumerate(doors):
+                for j in doors[x + 1:]:
+                    d = math.hypot(xy[i][0] - xy[j][0], xy[i][1] - xy[j][1])
+                    if d > 0.5 and around(cum[i], cum[j]) > d * 1.05 and inside(xy[i], xy[j]):
+                        extra.append((kind, [pts[i], pts[j]]))
+        ring = []
+        for k in range(n):
+            ring += [pts[k], *(c[1] for c in sorted(cuts[k]))]
+        out[-1] = (kind, ring + [pts[-1]])
+    print(f"areas: {len(extra)} ways across", flush=True)
+    return out + extra
+
+
+def junctions(ways):
+    """Nodes (lat, lon) and edges (a, b, length, kind, points) of the ways."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    use = defaultdict(int)
+    for _, pts in ways:
+        for i, (ref, _, _) in enumerate(pts):
+            use[ref] += 2 if i in (0, len(pts) - 1) else 1
+    node_of, nodes, edges = {}, [], []
+
+    def node(ref, lat, lon):
+        if ref not in node_of:
+            node_of[ref] = len(nodes)
+            nodes.append((lat, lon))
+        return node_of[ref]
+
+    for kind, pts in ways:
+        start = 0
+        for i in range(1, len(pts)):
+            if use[pts[i][0]] >= 2 or i == len(pts) - 1:
+                seg = pts[start:i + 1]
+                a, b = node(*seg[0]), node(*seg[-1])
+                length = sum(dist(*p[1:], *q[1:]) for p, q in zip(seg, seg[1:]))
+                if length > 0:
+                    edges.append((a, b, length, kind, simplify([p[1:] for p in seg], SIMPLIFY)))
+                start = i
+    if not edges:
+        return [], []
+    n = len(nodes)
+    _, lab = connected_components(coo_matrix((np.ones(len(edges)), ([e[0] for e in edges], [e[1] for e in edges])), shape=(n, n)), directed=False)
+    keep = np.bincount(lab)[lab] >= MIN_COMPONENT
+    new = np.cumsum(keep) - 1
+    return [p for p, k in zip(nodes, keep) if k], [(int(new[e[0]]), int(new[e[1]]), *e[2:]) for e in edges if keep[e[0]]]
+
+
+def write_tiles(nodes, edges, wanted, folder):
+    q = lambda p: (round(p[0] * 1e6 / UNIT), round(p[1] * 1e6 / UNIT))  # noqa: E731
+    at = [q(p) for p in nodes]
+    tile = [grid.tile(*p, grid.STREET) for p in nodes]
+    tiles = defaultdict(set)
+    for n, (a, b, *_r) in enumerate(edges):
+        for t in (tile[a], tile[b]):
+            if t in wanted:
+                tiles[t].add(n)
+    os.makedirs(folder, exist_ok=True)
+    total = 0
+    for (i, j), mine in tiles.items():
+        shapes = set()  # by place: ways drawn twice are one
+        for n in mine:
+            a, b, _, kind, pts = edges[n]
+            g = (at[a], *(q(p) for p in pts[1:-1]), at[b])
+            g = tuple(p for k, p in enumerate(g) if k == 0 or p != g[k - 1])
+            if len(g) > 1:
+                shapes.add((min(g, g[::-1]), kind))
+        order = sorted({p for g, _ in shapes for p in (g[0], g[-1])}, key=lambda p: (p[0] // 50, p[1], p[0]))
+        no = {p: k for k, p in enumerate(order)}
+        es = sorted(((no[g[0]], no[g[-1]], kind, g) if no[g[0]] <= no[g[-1]] else (no[g[-1]], no[g[0]], kind, g[::-1])) for g, kind in shapes)
+        if not es:
+            continue
+        blob = tilefile.pack({
+            "nlat": ("d", [p[0] for p in order]), "nlon": ("d", [p[1] for p in order]),
+            "ea": ("d", [e[0] for e in es]), "eb": ("v", [e[1] - e[0] for e in es]), "kind": ("b", [e[2] for e in es]),
+            "gn": ("v", [len(e[3]) - 2 for e in es]),
+            "glat": ("v", [y[0] - x[0] for e in es for x, y in zip(e[3], e[3][1:-1])]),
+            "glon": ("v", [y[1] - x[1] for e in es for x, y in zip(e[3], e[3][1:-1])])}, unit=UNIT)
+        total += len(blob)
+        with open(os.path.join(folder, f"{i}_{j}.bin"), "wb") as f:
+            f.write(blob)
+    return len(tiles), total
+
+
+def cut(nodes, edges, stops):
+    """The graph with the stops [(number, lat, lon)] as nodes: (neighbours per node, node per stop)."""
+    cell = 0.0025
+    cells = defaultdict(list)
+    for ei, e in enumerate(edges):
+        g = e[4]
+        for k in range(len(g) - 1):
+            n = max(1, math.ceil(max(abs(g[k + 1][0] - g[k][0]), abs(g[k + 1][1] - g[k][1])) / cell))
+            for c in {(int((g[k][0] + (g[k + 1][0] - g[k][0]) * t / n) // cell), int((g[k][1] + (g[k + 1][1] - g[k][1]) * t / n) // cell)) for t in range(n + 1)}:
+                cells[c].append((ei, k))
+    cuts = defaultdict(list)
+    for no, la, lo in stops:
+        ci, cj, cx = int(la // cell), int(lo // cell), math.cos(math.radians(la))
+        best = (SNAP_MAX,)
+        for di in (-1, 0, 1):
+            for dj in (-2, -1, 0, 1, 2):
+                for ei, k in cells.get((ci + di, cj + dj), ()):
+                    (a1, o1), (a2, o2) = edges[ei][4][k:k + 2]
+                    dx, dy = (o2 - o1) * cx, a2 - a1
+                    l2 = dx * dx + dy * dy
+                    t = max(0.0, min(1.0, ((lo - o1) * cx * dx + (la - a1) * dy) / l2)) if l2 else 0.0
+                    d = dist(la, lo, a1 + t * dy, o1 + t * (o2 - o1))
+                    if d < best[0]:
+                        best = (d, ei, k, t)
+        if len(best) > 1:
+            d, ei, k, t = best
+            g = edges[ei][4]
+            total = sum(dist(*p, *q) for p, q in zip(g, g[1:])) or 1.0
+            along = sum(dist(*p, *q) for p, q in zip(g[:k + 1], g[1:k + 1])) + t * dist(*g[k], *g[k + 1])
+            cuts[ei].append((along / total * edges[ei][2], no, d))
+    adj = [[] for _ in nodes]
+    node = {}
+
+    def link(a, b, w):
+        adj[a].append((b, w))
+        adj[b].append((a, w))
+
+    for ei, (a, b, length, *_r) in enumerate(edges):
+        last, off = a, 0.0
+        for along, no, d in sorted(cuts.get(ei, ())):
+            adj.append([])
+            link(last, len(adj) - 1, max(0.0, along - off))
+            node[no] = last = len(adj) - 1
+            off = along
+        link(last, b, max(0.0, length - off))
+    return adj, node
+
+
+def footpaths(adj, node, sources):
+    at = defaultdict(list)
+    for no, n in node.items():
+        at[n].append(no)
+    for no in sources:
+        if no not in node:
+            continue
+        best, heap = {node[no]: 0.0}, [(0.0, node[no])]
+        while heap:
+            d, u = heapq.heappop(heap)
+            if d > best[u]:
+                continue
+            for other in at.get(u, ()):
+                if other != no:
+                    yield no, other, d
+            for v, w in adj[u]:
+                w += d
+                if w <= FOOT_MAX and w < best.get(v, 1e18):
+                    best[v] = w
+                    heapq.heappush(heap, (w, v))
+
+
+def main():
+    pbf, work, bi, bj = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+    t0 = time.time()
+    log = lambda *x: print(*x, f" ({time.time() - t0:.0f}s)", flush=True)  # noqa: E731
+    s, w = bi * grid.BLOCK[0], bj * grid.BLOCK[1]
+    box = (s - MARGIN[0], w - MARGIN[1], s + grid.BLOCK[0] + MARGIN[0], w + grid.BLOCK[1] + MARGIN[1])
+    net = dict(np.load(os.path.join(work, "net.npz")))
+    lat, lon, parent = net["lat"], net["lon"], net["parent"].tolist()
+    near = np.flatnonzero((lat >= box[0]) & (lat <= box[2]) & (lon >= box[1]) & (lon <= box[3]))
+    block = lambda t, size: (math.floor(t[0] * size[0] / grid.BLOCK[0] + 1e-9), math.floor(t[1] * size[1] / grid.BLOCK[1] + 1e-9)) == (bi, bj)  # noqa: E731
+    wanted = {(i + a, j + b) for i, j in zip(*(x.tolist() for x in grid.tiles(lat[near], lon[near], grid.STREET))) for a in (-1, 0, 1) for b in (-1, 0, 1)}
+    wanted = {t for t in wanted if block(t, grid.STREET)}
+
+    ways = cross_areas(read_ways(pbf, box))
+    nodes, edges = junctions(ways)
+    log(f"block {bi}/{bj}: {len(near)} stops, {len(ways)} ways, {len(nodes)} junctions, {len(edges)} edges")
+    del ways
+    log("street tiles: {}, {:.1f} MB".format(*(lambda n, b: (n, b / 1e6))(*write_tiles(nodes, edges, wanted, os.path.join(work, "street")))))
+
+    off, stops, rail_pat = net["pat_off"], net["pat_stops"], net["pat_rail"]
+    rail = np.zeros(len(lat), dtype=bool)
+    rail[stops[np.repeat(rail_pat, np.diff(off))]] = True
+    local = np.zeros(len(lat), dtype=bool)
+    local[stops[~np.repeat(rail_pat, np.diff(off))]] = True
+    adj, node = cut(nodes, edges, [(int(n), float(lat[n]), float(lon[n])) for n in near])
+    mine = [int(n) for n in near if grid.tile(lat[n], lon[n], grid.BLOCK) == (bi, bj)]
+    log(f"{len(node)} of {len(near)} stops next to a street")
+    paths = {(a, b): d for a, b, d in footpaths(adj, node, mine)}
+    station = defaultdict(list)
+    for n in near:
+        if parent[n] >= 0:
+            station[parent[n]].append(int(n))
+    for a in mine:
+        for b in station.get(parent[a], ()):
+            if a != b and (a, b) not in paths:
+                d = dist(lat[a], lon[a], lat[b], lon[b]) * DETOUR
+                if d <= FOOT_MAX:
+                    paths[a, b] = d
+    files = defaultdict(list)
+    for (a, b), d in paths.items():
+        if local[a] and (a < b or not local[b]):
+            files["cell", grid.tile(lat[a], lon[a], grid.CELL)].append((a, b - a, round(d)))
+        if rail[a] and rail[b] and a < b:
+            files["rail", grid.tile(lat[a], lon[a], grid.RAIL)].append((a, b - a, round(d)))
+    total = 0
+    for (layer, (i, j)), rows in files.items():
+        os.makedirs(os.path.join(work, layer), exist_ok=True)
+        fa, fb, fl = zip(*sorted(rows))
+        blob = tilefile.pack({"fa": ("d", fa), "fb": ("v", fb), "fl": ("v", fl)})
+        total += len(blob)
+        with open(os.path.join(work, layer, f"{i}_{j}.f"), "wb") as f:
+            f.write(blob)
+    log(f"walks between stops: {len(paths)} both ways, {total / 1e6:.2f} MB")
+
+
+if __name__ == "__main__":
+    main()

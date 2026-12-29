@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""The way every vehicle takes between two stops, routed on OpenStreetMap (ODbL).
+
+    python build/shapes.py block.osm.pbf work/ I J      buses, trams, metros of a block
+    python build/shapes.py rail.osm.pbf work/ rail      all trains
+
+The feed has no shapes, so without this a ride would be drawn as straight lines from stop to stop. In
+the spirit of pfaedle (github.com/ad-freiburg/pfaedle), much simplified: trains, trams and metros go on
+railway tracks; buses on the roads they may drive (one-way streets respected unless open to buses),
+main roads slightly preferred. Where OpenStreetMap has the line itself (a type=route relation per
+direction), the hop keeps to its streets: any other one costs OFF_LINE times as much. Otherwise each
+stop may start or end its hop on any track or road within SNAP m; the shortest such way is kept unless
+it is a detour (longer than DETOUR x the straight distance + SLACK m), and then the hop stays straight.
+
+Output: work/cell/<i>_<j>.l and work/rail/<i>_<j>.l, in the order of the pieces and stops of the .t file:
+  hop (per stop: number of the shape to the pattern's next stop + 1, 0 = none)
+  hn, hlat, hlon: points of each shape (count; 1e-5 degrees)
+  pk (stops, by position in `pst`, whose place is another one in this line's relation: where one gets
+  on this bus), pla, plo (1e-5 degrees), pbay (number of the bay, 0 = none)
+  klat, klon (1e-5 degrees): bus platforms in the tile
+  col (names), pcol (per piece: colour of the line, "" = unknown)
+"""
+import heapq
+import math
+import os
+import re
+import sys
+import time
+from collections import defaultdict
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import grid  # noqa: E402
+import tilefile  # noqa: E402
+from streets import simplify  # noqa: E402
+
+MARGIN = (0.12, 0.18)  # degrees of roads read around the block
+R = 6371008.8
+SIMPLIFY = 2.0
+DETOUR, SLACK = 2.5, 800.0
+SNAP = {"rail": 120.0, "road": 70.0}
+SNAP_COST = 10.0  # each metre between stop and way counts this much: a bus stops on the street next to
+                  # the stop even if the street behind the houses is the shorter way
+MAX_CAND = 8
+OFF_LINE = 6.0  # a street outside the line's own relation counts as this many times longer
+STOP_NEAR = 200.0  # m between a timetable stop and the same stop in the relation (a big bus station has one point)
+BAYS, AROUND = 4, 100.0  # more platforms than that within so many m: a bus station, where the bay of the
+                         # relation is often not the one used (two roads crossing make four)
+SAME = 12.0  # m: the timetable's place of a stop is that of a platform in OpenStreetMap
+PAIR = 120.0  # m between a stop on the road and its platform in the relation
+ON_LINE = {"rail": 120.0, "road": 25.0}  # m between a stop and the line's own streets
+ROUTES = {"bus": "road", "trolleybus": "road", "train": "rail", "light_rail": "rail", "subway": "rail",
+          "tram": "rail", "monorail": "rail", "funicular": "rail"}
+CELL = 150.0
+
+RAIL = {"rail", "light_rail", "subway", "tram", "narrow_gauge", "funicular", "monorail"}
+# GTFS route types (basic and extended) that run on rails; buses get roads, others stay straight
+RAIL_TYPES = {0, 1, 2, 5, 7, 12} | set(range(100, 118)) | set(range(400, 406)) | {900, 901, 902, 903, 906, 1400}
+ROAD_TYPES = {3, 11} | set(range(200, 210)) | set(range(700, 717)) | {800}
+DRIVE = {
+    "motorway": 1.0, "motorway_link": 1.0, "trunk": 1.0, "trunk_link": 1.0, "primary": 1.0,
+    "primary_link": 1.0, "secondary": 1.0, "secondary_link": 1.0, "tertiary": 1.05, "tertiary_link": 1.05,
+    "unclassified": 1.15, "residential": 1.2, "living_street": 1.5, "road": 1.2, "service": 1.6,
+    "busway": 0.9, "bus_guideway": 0.9,
+}
+NO = {"no", "private", "agricultural", "forestry", "delivery", "destination"}
+BUS_YES = {"yes", "designated", "permissive"}
+LANDUSE_SERVICE_NO = {"parking_aisle", "driveway", "drive-through", "emergency_access"}
+
+
+def classify(tags):
+    """(network, cost factor, oneway) of a way; oneway: 0 both, 1 forward only, -1 backward only."""
+    rw = tags.get("railway")
+    if rw in RAIL:
+        f = 2.0 if tags.get("service") in ("yard", "siding") else 1.0
+        return "rail", f, 0
+    hw = tags.get("highway")
+    bus = tags.get("bus") in BUS_YES or tags.get("psv") in BUS_YES
+    if hw in DRIVE:
+        if tags.get("service") in LANDUSE_SERVICE_NO and not bus:
+            return None
+        if (tags.get("access") in NO or tags.get("motor_vehicle") in NO or tags.get("vehicle") in NO) and not bus:
+            return None
+        f = DRIVE[hw]
+    elif hw == "pedestrian" and bus:
+        f = 1.3
+    else:
+        return None
+    ow = tags.get("oneway")
+    oneway = 0
+    if ow in ("yes", "1", "true") or tags.get("junction") in ("roundabout", "circular") or (
+            hw in ("motorway", "motorway_link") and ow != "no"):
+        oneway = 1
+    elif ow == "-1":
+        oneway = -1
+    if tags.get("oneway:bus") == "no" or tags.get("oneway:psv") == "no":
+        oneway = 0
+    return "road", f, oneway
+
+
+def norm(ref):
+    return "".join((ref or "").split()).upper()
+
+
+def platform_no(tags):
+    """The number of a bus bay ("Bstg. 4"), 0 if it has none."""
+    for t in (tags.get("local_ref"), tags.get("ref"), tags.get("name")):
+        m = re.fullmatch(r"(?:.*(?:Bstg|Bussteig|Steig|Bstg\.)\.?\s*)?(\d{1,3})", (t or "").strip())
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def colour(c):
+    c = (c or "").lstrip("#").upper()
+    return c if re.fullmatch("[0-9A-F]{6}", c) else "".join(x * 2 for x in c) if re.fullmatch("[0-9A-F]{3}", c) else ""
+
+
+def read_lines(pbf, kx, ky):
+    """(net, line) -> [(set of way ids, its stops in order, colour, box of the stops)] from the route relations.
+    A stop: (points (x, y) to know it by, where one gets on: (x, y, bay number) or None)."""
+    import osmium
+    rels, need = [], {"n": set(), "w": set()}
+    for o in osmium.FileProcessor(pbf, osmium.osm.RELATION):
+        net = ROUTES.get(o.tags.get("route"))
+        if o.tags.get("type") != "route" or not net or not o.tags.get("ref"):
+            continue
+        ways = {m.ref for m in o.members if m.type == "w" and not m.role.startswith("platform")}
+        # a stop may be there as a point on the road, as a platform or (usually) as both, one after the other
+        halts = [(m.type, m.ref, m.role.startswith("platform")) for m in o.members
+                 if (m.type == "n" and m.role.startswith("stop")) or (m.type in "nw" and m.role.startswith("platform"))]
+        if ways and len(halts) > 1:
+            for t, ref, _ in halts:
+                need[t].add(ref)
+            rels += [(net, norm(ref), ways, halts, colour(o.tags.get("colour"))) for ref in o.tags.get("ref").split(";")]
+    at = {}
+    for o in osmium.FileProcessor(pbf, osmium.osm.NODE).with_filter(osmium.filter.IdFilter(need["n"])):
+        at["n", o.id] = (o.location.lon * kx, o.location.lat * ky, platform_no(o.tags))
+    fp = osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.EntityFilter(osmium.osm.WAY))
+    for o in fp.with_filter(osmium.filter.IdFilter(need["w"])):
+        pts = [(n.location.lon * kx, n.location.lat * ky) for n in o.nodes if n.location.valid()]
+        if pts:
+            at["w", o.id] = (*(sum(p[k] for p in pts) / len(pts) for k in (0, 1)), platform_no(o.tags))
+    lines = defaultdict(list)
+    for net, ref, ways, halts, col in rels:
+        stops = []
+        for t, i, platform in halts:
+            p = at.get((t, i))
+            if not p:
+                continue
+            last = stops[-1] if stops else None
+            if platform and last and not last[1] and math.dist(p[:2], last[0][0]) <= PAIR:
+                stops[-1] = (last[0] + [p[:2]], p)
+            else:
+                stops.append(([p[:2]], p if platform else None))
+        if stops:
+            xy = [p for pts, _ in stops for p in pts]
+            box = tuple(f(p[k] for p in xy) for f in (min, max) for k in (0, 1))
+            lines[net, ref].append((ways, stops, col, box))
+    return lines
+
+
+def read_platforms(pbf, bbox):
+    """(lat, lon) of all bus platforms, whether a line's relation has them or not."""
+    import osmium
+    s, w, n, e = bbox
+    out = []
+    fp = osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.KeyFilter("public_transport", "highway"))
+    for o in fp:
+        t = o.tags
+        if not (t.get("highway") == "bus_stop" or (t.get("bus") == "yes" or t.get("highway") == "platform")
+                and "platform" in (t.get("public_transport"), t.get("highway"))):
+            continue
+        if t.get("public_transport") == "stop_position" or o.is_relation():
+            continue
+        pts = [(o.location.lat, o.location.lon)] if o.is_node() else [
+            (p.location.lat, p.location.lon) for p in o.nodes if p.location.valid()]
+        if pts and s <= pts[0][0] <= n and w <= pts[0][1] <= e:
+            out.append(tuple(sum(p[k] for p in pts) / len(pts) for k in (0, 1)))
+    return out
+
+
+def on_line(rels, a, b):
+    """The relation of a line that calls at a and then at b: (ways, its stop near a, its stop near b, colour)."""
+    best = (math.inf, None)
+    for ways, stops, col, (x1, y1, x2, y2) in rels:
+        if not all(x1 - STOP_NEAR <= p[0] <= x2 + STOP_NEAR and y1 - STOP_NEAR <= p[1] <= y2 + STOP_NEAR for p in (a, b)):
+            continue
+        da, db = ([min(math.dist(q, p) for q in pts) for pts, _ in stops] for p in (a, b))
+        for i, d in enumerate(da):
+            if d > STOP_NEAR:
+                continue
+            for j in range(i + 1, len(stops)):
+                c = d + db[j] + 60 * (j - i - 1)
+                if db[j] <= STOP_NEAR and c < best[0]:
+                    best = (c, (ways, stops[i], stops[j], col))
+    return best[1]
+
+
+def read_ways(pbf, bbox):
+    import osmium
+    s, w, n, e = bbox
+    out = {"rail": [], "road": []}
+    fp = osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.KeyFilter("highway", "railway"))
+    for o in fp:
+        if not o.is_way():
+            continue
+        c = classify({t.k: t.v for t in o.tags})
+        if not c:
+            continue
+        pts = [(nd.ref, nd.location.lat, nd.location.lon) for nd in o.nodes if nd.location.valid()]
+        if len(pts) < 2 or not any(s <= p[1] <= n and w <= p[2] <= e for p in pts):
+            continue
+        out[c[0]].append((c[1], c[2], pts, o.id))
+    return out
+
+
+class _LineCost:
+    """Cost factors of the edges for one line: its own streets are all alike."""
+
+    def __init__(self, net, line):
+        self.net, self.line = net, line
+
+    def __getitem__(self, ei):
+        return 1.0 if self.net.way[ei] in self.line else OFF_LINE * self.net.ecost[ei]
+
+
+class Net:
+    """Junction graph of one network; edges keep their full shape in local metres."""
+
+    def __init__(self, ways, kx, ky):
+        self.kx, self.ky = kx, ky
+        use = defaultdict(int)
+        for _, _, pts, _ in ways:
+            for i, (ref, _, _) in enumerate(pts):
+                use[ref] += 2 if i in (0, len(pts) - 1) else 1
+        node_of = {}
+        self.nx, self.ny = [], []
+
+        def node(ref, lat, lon):
+            if ref not in node_of:
+                node_of[ref] = len(self.nx)
+                self.nx.append(lon * kx)
+                self.ny.append(lat * ky)
+            return node_of[ref]
+
+        self.ea, self.eb, self.elen, self.ecost, self.edir = [], [], [], [], []
+        self.way = []
+        self.gx, self.gy = [], []  # per edge: lists of x, y (a -> b)
+        for f, ow, pts, way in ways:
+            start = 0
+            for i in range(1, len(pts)):
+                if use[pts[i][0]] >= 2 or i == len(pts) - 1:
+                    seg = pts[start:i + 1]
+                    xs = [p[2] * kx for p in seg]
+                    ys = [p[1] * ky for p in seg]
+                    L = sum(math.hypot(xs[k + 1] - xs[k], ys[k + 1] - ys[k]) for k in range(len(seg) - 1))
+                    if L > 0:
+                        self.ea.append(node(*seg[0]))
+                        self.eb.append(node(*seg[-1]))
+                        self.elen.append(L)
+                        self.ecost.append(f)
+                        self.edir.append(ow)
+                        self.way.append(way)
+                        self.gx.append(xs)
+                        self.gy.append(ys)
+                    start = i
+        self.adj = [[] for _ in self.nx]  # (edge, forward)
+        for ei, (a, b, d) in enumerate(zip(self.ea, self.eb, self.edir)):
+            if d >= 0:
+                self.adj[a].append((ei, True))
+            if d <= 0:
+                self.adj[b].append((ei, False))
+        self.grid = None
+
+    def index(self, points, radius):
+        """Grid of the segments near the given points only (keeps memory small)."""
+        want = set()
+        r = int(math.ceil(radius / CELL))
+        for x, y in points:
+            cx, cy = int(x // CELL), int(y // CELL)
+            for i in range(cx - r, cx + r + 1):
+                for j in range(cy - r, cy + r + 1):
+                    want.add((i, j))
+        grid = defaultdict(list)
+        for ei, (xs, ys) in enumerate(zip(self.gx, self.gy)):
+            for k in range(len(xs) - 1):
+                c1, c2 = int(min(xs[k], xs[k + 1]) // CELL), int(max(xs[k], xs[k + 1]) // CELL)
+                r1, r2 = int(min(ys[k], ys[k + 1]) // CELL), int(max(ys[k], ys[k + 1]) // CELL)
+                for i in range(c1, c2 + 1):
+                    for j in range(r1, r2 + 1):
+                        if (i, j) in want:
+                            grid[(i, j)].append((ei, k))
+        self.grid = grid
+
+    def snap(self, x, y, radius, line=None):
+        """Up to MAX_CAND (edge, arc position, distance), nearest first, one per edge (of the line)."""
+        best = {}
+        r = int(math.ceil(radius / CELL))
+        cx, cy = int(x // CELL), int(y // CELL)
+        for i in range(cx - r, cx + r + 1):
+            for j in range(cy - r, cy + r + 1):
+                for ei, k in self.grid.get((i, j), ()):
+                    if line is not None and self.way[ei] not in line:
+                        continue
+                    xs, ys = self.gx[ei], self.gy[ei]
+                    ax, ay, bx, by = xs[k], ys[k], xs[k + 1], ys[k + 1]
+                    dx, dy = bx - ax, by - ay
+                    L2 = dx * dx + dy * dy
+                    t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L2))
+                    d = math.hypot(x - ax - t * dx, y - ay - t * dy)
+                    if d <= radius and (ei not in best or d < best[ei][1]):
+                        s = sum(math.hypot(xs[q + 1] - xs[q], ys[q + 1] - ys[q]) for q in range(k)) + t * math.sqrt(L2)
+                        best[ei] = (s, d)
+        c = sorted(((ei, s, d) for ei, (s, d) in best.items()), key=lambda v: v[2])
+        return c[:MAX_CAND]
+
+    def sub(self, ei, s1, s2):
+        """Shape of edge ei between arc positions s1 and s2 (reversed if s2 < s1)."""
+        xs, ys = self.gx[ei], self.gy[ei]
+        lo, hi = min(s1, s2), max(s1, s2)
+
+        def at(s):
+            acc = 0.0
+            for k in range(len(xs) - 1):
+                L = math.hypot(xs[k + 1] - xs[k], ys[k + 1] - ys[k])
+                if acc + L >= s or k == len(xs) - 2:
+                    t = 0.0 if L == 0 else max(0.0, min(1.0, (s - acc) / L))
+                    return (xs[k] + t * (xs[k + 1] - xs[k]), ys[k] + t * (ys[k + 1] - ys[k])), k
+                acc += L
+            return (xs[-1], ys[-1]), len(xs) - 2
+
+        (p1, k1), (p2, k2) = at(lo), at(hi)
+        pts = [p1] + [(xs[k], ys[k]) for k in range(k1 + 1, k2 + 1)] + [p2]
+        return pts if s2 >= s1 else pts[::-1]
+
+    def route(self, a, b, line=None):
+        """Shortest way from near point a to near point b, as (cost, [(x, y)]), or None.
+        `line`: ids of the ways the line runs on; others are used only to bridge gaps."""
+        cost = self.ecost if line is None else _LineCost(self, line)
+        ra = self.snap(a[0], a[1], self.radius, line)
+        rb = self.snap(b[0], b[1], self.radius, line)
+        if not ra or not rb:
+            return None
+        crow = math.hypot(b[0] - a[0], b[1] - a[1])
+        limit = DETOUR * crow + SLACK
+        best = (math.inf, None)
+        # both ends on one edge, in a direction it may be driven
+        for ei, s1, d1 in ra:
+            for ej, s2, d2 in rb:
+                if ei == ej and (self.edir[ei] == 0 or (s2 >= s1) == (self.edir[ei] > 0)):
+                    c = abs(s2 - s1) * cost[ei] + SNAP_COST * (d1 + d2)
+                    if c < best[0]:
+                        best = (c, ("same", ei, s1, s2))
+        # targets: reaching node v ends the trip with extra cost
+        goal = defaultdict(list)
+        for ej, s2, d2 in rb:
+            L, f, d = self.elen[ej], cost[ej], self.edir[ej]
+            if d >= 0:
+                goal[self.ea[ej]].append((s2 * f + SNAP_COST * d2, ej, s2, True))
+            if d <= 0:
+                goal[self.eb[ej]].append(((L - s2) * f + SNAP_COST * d2, ej, s2, False))
+        nx, ny = self.nx, self.ny
+        h = lambda v: max(0.0, math.hypot(nx[v] - b[0], ny[v] - b[1]) - self.radius)  # noqa: E731
+        g, prev, heap = {}, {}, []
+        for ei, s1, d1 in ra:
+            L, f, d = self.elen[ei], cost[ei], self.edir[ei]
+            for v, c, fwd in ((self.eb[ei], (L - s1) * f, True), (self.ea[ei], s1 * f, False)):
+                if (d >= 0 if fwd else d <= 0):
+                    c += SNAP_COST * d1
+                    if c < g.get(v, math.inf):
+                        g[v] = c
+                        prev[v] = ("start", ei, s1, fwd)
+                        heapq.heappush(heap, (c + h(v), c, v))
+        done = set()
+        while heap:
+            fsc, c, v = heapq.heappop(heap)
+            if fsc >= best[0] or fsc > limit * (1.7 if line is None else OFF_LINE):
+                break
+            if v in done:
+                continue
+            done.add(v)
+            for extra, ej, s2, fwd in goal.get(v, ()):
+                if c + extra < best[0]:
+                    best = (c + extra, ("end", v, ej, s2, fwd))
+            for ei, fwd in self.adj[v]:
+                w = self.eb[ei] if fwd else self.ea[ei]
+                c2 = c + self.elen[ei] * cost[ei]
+                if c2 < g.get(w, math.inf):
+                    g[w] = c2
+                    prev[w] = ("edge", ei, fwd, v)
+                    heapq.heappush(heap, (c2 + h(w), c2, w))
+        if best[1] is None:
+            return None
+        how = best[1]
+        if how[0] == "same":
+            _, ei, s1, s2 = how
+            pts = self.sub(ei, s1, s2)
+        else:
+            _, v, ej, s2, fwd_end = how
+            tail = self.sub(ej, 0.0 if fwd_end else self.elen[ej], s2)
+            body = []
+            while True:
+                p = prev[v]
+                if p[0] == "start":
+                    _, ei, s1, fwd = p
+                    body = self.sub(ei, s1, self.elen[ei] if fwd else 0.0) + body
+                    break
+                _, ei, fwd, u = p
+                xs, ys = self.gx[ei], self.gy[ei]
+                seg = list(zip(xs, ys)) if fwd else list(zip(xs[::-1], ys[::-1]))
+                body = seg[1:] + body
+                v = u
+            pts = body + tail[1:]
+        L = sum(math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]) for k in range(len(pts) - 1))
+        if L > limit:
+            return None
+        return best[0], pts
+
+
+def main():
+    from scipy.spatial import cKDTree
+    pbf, work = sys.argv[1:3]
+    t0 = time.time()
+    log = lambda *x: print(*x, f" ({time.time() - t0:.0f}s)", flush=True)  # noqa: E731
+    net = dict(np.load(os.path.join(work, "net.npz")))
+    slat, slon, off, pst = net["lat"].tolist(), net["lon"].tolist(), net["pat_off"].tolist(), net["pat_stops"].tolist()
+    short, ptype = [norm(x) for x in net["pat_short"].tolist()], net["pat_type"].tolist()
+    trains = sys.argv[3] == "rail"
+    if trains:
+        box = grid.AREA
+        mine = np.flatnonzero(net["piece_layer"] == 1)
+    else:
+        bi, bj = int(sys.argv[3]), int(sys.argv[4])
+        s, w = bi * grid.BLOCK[0], bj * grid.BLOCK[1]
+        box = (s - MARGIN[0], w - MARGIN[1], s + grid.BLOCK[0] + MARGIN[0], w + grid.BLOCK[1] + MARGIN[1])
+        n = round(grid.BLOCK[0] / grid.CELL[0])
+        mine = np.flatnonzero((net["piece_layer"] == 0) & (net["piece_ti"] // n == bi) & (net["piece_tj"] // n == bj))
+    folder = "rail" if trains else "cell"
+    ky = math.radians(1) * R
+    kx = ky * math.cos(math.radians((box[0] + box[2]) / 2))
+    at = lambda s: (slon[s] * kx, slat[s] * ky)  # noqa: E731
+    kind = lambda p: "rail" if ptype[p] in RAIL_TYPES else "road" if ptype[p] in ROAD_TYPES else None  # noqa: E731
+    pieces = [(int(net["piece_ti"][k]), int(net["piece_tj"][k]), int(net["piece_pid"][k]), int(net["piece_pos"][k]), int(net["piece_len"][k])) for k in mine]
+    if not pieces:
+        return log("nothing here")
+
+    lines = read_lines(pbf, kx, ky)
+    platforms = [] if trains else read_platforms(pbf, box)
+    ways = read_ways(pbf, box)
+    log(f"{len(pieces)} pieces; {sum(map(len, lines.values()))} line relations, {len(platforms)} platforms, "
+        f"{len(ways['rail'])} tracks, {len(ways['road'])} roads")
+    nets = {}
+    for k in ("rail", "road"):
+        nets[k] = Net(ways.pop(k), kx, ky)
+        nets[k].radius = SNAP[k]
+    rel = {}  # (net, line, a, b) -> on_line()
+
+    def found(p, k):
+        """The relation for the hop from stop k of pattern p."""
+        o, nt = off[p], kind(p)
+        key = (nt, short[p], pst[o + k], pst[o + k + 1])
+        if key not in rel:
+            rs = lines.get(key[:2])
+            rel[key] = on_line(rs, at(key[2]), at(key[3])) if rs else None
+        return rel[key]
+
+    near = {"rail": set(), "road": set()}
+    for _, _, p, pos, n in pieces:
+        if not kind(p):
+            continue
+        last = off[p + 1] - off[p] - 1
+        for k in range(max(0, pos - 1), min(pos + n + 1, last)):
+            r = found(p, k)
+            near[kind(p)].update((at(pst[off[p] + k]), at(pst[off[p] + k + 1])))
+            for stop in r[1:3] if r else ():
+                near[kind(p)].update(q[:2] for q in (*stop[0], stop[1]) if q)
+    for k, g in nets.items():
+        g.index(near[k], SNAP[k])
+    log("ready to route")
+
+    plats = cKDTree([(p[1] * kx, p[0] * ky) for p in platforms]) if platforms else None
+    bays, right = {}, {}
+
+    def place(stop, ways, s):
+        """Where one gets on at stop s of a bus relation, if that is next to the line's streets. None if
+        the timetable is right already: OpenStreetMap has a platform at its place, and at a big stop the
+        timetable knows better than the relation which one is used."""
+        if s not in right:
+            right[s] = plats is not None and plats.query(at(s))[0] <= SAME
+        if right[s]:
+            return None
+        p = stop[1]
+        if p and p not in bays:
+            bays[p] = len(plats.query_ball_point(p[:2], AROUND)) if plats is not None else 0
+        return p if p and bays[p] <= BAYS and nets["road"].snap(p[0], p[1], ON_LINE["road"], ways) else None
+
+    spots = {}
+
+    def spot(p, k):
+        """By the hop that leaves here, at the end of the line by the one that came."""
+        if kind(p) != "road":
+            return None
+        o, last = off[p], off[p + 1] - off[p] - 1
+        key = (short[p], pst[o + k], pst[o + k + 1] if k < last else None, pst[o + k - 1] if k else None)
+        if key not in spots:
+            leave, come = k < last and found(p, k), k and found(p, k - 1)
+            r = leave or come
+            spots[key] = place(r[1] if leave else r[2], r[0], pst[o + k]) if r else None
+        return spots[key]
+
+    shapes, count = {}, defaultdict(int)
+
+    def shape(p, k):
+        """Points (1e-5 degrees) of the hop from stop k of pattern p, None if it stays straight."""
+        nt = kind(p)
+        if not nt:
+            return None
+        a, b = pst[off[p] + k], pst[off[p] + k + 1]
+        ref = short[p] if (nt, short[p]) in lines else ""
+        key = (nt, a, b, ref, spot(p, k), spot(p, k + 1))
+        if key in shapes:
+            return shapes[key]
+        g, r = nets[nt], found(p, k)
+        ends = [q[:2] if q else at(s) for q, s in ((key[4], a), (key[5], b))]
+        way = None
+        if r:  # the stop, or the relation's where that is off the line (bus stations)
+            on = [q if g.snap(*q, ON_LINE[nt], r[0]) else min(z[0], key=lambda v: math.dist(v, q)) for q, z in zip(ends, r[1:3])]
+            way = g.route(*on, r[0])
+        elif ref:  # the relation lacks one of the stops, but its streets may pass both
+            way = min((w for ways, *_ in lines[nt, ref] if all(g.snap(*q, ON_LINE[nt], ways) for q in ends)
+                       if (w := g.route(*ends, ways))), default=None)
+        count[nt, "line"] += way is not None
+        way = way or g.route(*ends)
+        pts = None
+        if way and len(way[1]) >= 2:
+            pts = tuple((round(q[0] * 1e5), round(q[1] * 1e5)) for q in simplify([(y / ky, x / kx) for x, y in way[1]], SIMPLIFY))
+        count[nt, "hops"] += 1
+        count[nt, "routed"] += pts is not None
+        shapes[key] = pts
+        return pts
+
+    tiles = defaultdict(list)
+    for i, j, p, pos, n in pieces:
+        tiles[i, j].append((p, pos, n))
+    known = defaultdict(list)
+    for la, lo in platforms:
+        known[grid.tile(la, lo, grid.CELL)].append((round(la * 1e5), round(lo * 1e5)))
+    total = 0
+    os.makedirs(os.path.join(work, folder), exist_ok=True)
+    for done, ((i, j), ps) in enumerate(sorted(tiles.items())):
+        no, hop, cols, pcol, moved, n_stop = {}, [], {"": 0}, [], [], 0
+        for p, pos, n in ps:
+            last = off[p + 1] - off[p] - 1
+            col = ""
+            for k in range(pos, pos + n):
+                pts = shape(p, k) if k < last else None
+                hop.append(no.setdefault(pts, len(no)) + 1 if pts else 0)
+                q = spot(p, k)
+                if q:
+                    moved.append((n_stop, round(q[1] / ky * 1e5), round(q[0] / kx * 1e5), q[2]))
+                n_stop += 1
+                r = not col and k < last and kind(p) and found(p, k)
+                col = col or (r[3] if r else "")
+            pcol.append(cols.setdefault(col, len(cols)))
+        kn = sorted(known.get((i, j), ()))
+        blob = tilefile.pack({
+            "hop": ("v", hop), "hn": ("v", [len(x) for x in no]),
+            "hlat": ("d", [q[0] for x in no for q in x]), "hlon": ("d", [q[1] for x in no for q in x]),
+            "pk": ("d", [m[0] for m in moved]), "pla": ("d", [m[1] for m in moved]), "plo": ("d", [m[2] for m in moved]),
+            "pbay": ("v", [m[3] for m in moved]), "klat": ("d", [q[0] for q in kn]), "klon": ("d", [q[1] for q in kn]),
+            "col": ("s", list(cols)), "pcol": ("v", pcol)})
+        total += len(blob)
+        with open(os.path.join(work, folder, f"{i}_{j}.l"), "wb") as f:
+            f.write(blob)
+        if done % 20 == 19:
+            log(f"  {done + 1} of {len(tiles)} tiles, {len(shapes)} hops")
+    for nt in ("rail", "road"):
+        log(f"{nt}: {count[nt, 'routed']} of {count[nt, 'hops']} hops routed, {count[nt, 'line']} along the line's relation")
+    log(f"{len(tiles)} tiles, {total / 1e6:.2f} MB")
+
+
+if __name__ == "__main__":
+    main()

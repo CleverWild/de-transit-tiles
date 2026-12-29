@@ -1,0 +1,6 @@
+work/
+site/
+blocks/
+__pycache__/
+*.pbf
+*.zip

@@ -1,1 +1,25 @@
 # de-transit-tiles
+
+Public transport timetables and walkable streets of Germany, cut into small static files, so that a
+journey planner can run in the browser and only fetch the surroundings of the journey.
+
+The files are built weekly by GitHub Actions and served by GitHub Pages:
+
+- `index.json` — version, days covered, list of tiles
+- `<version>/cell/<i>_<j>.bin` — buses, trams, metros and walks between stops, about 11 × 11 km
+- `<version>/rail/<i>_<j>.bin` — trains, about 55 × 55 km
+- `<version>/…/<i>_<j>.line` — the ways the lines take, for drawing
+- `street/<i>_<j>.bin` — walkable streets, about 2 × 2 km, around stops
+
+`i` and `j` are latitude and longitude divided by the tile size, rounded down. The format is described
+in [build/tilefile.py](build/tilefile.py), the contents in [build/pack.py](build/pack.py),
+[build/timetable.py](build/timetable.py), [build/streets.py](build/streets.py) and
+[build/shapes.py](build/shapes.py).
+
+## Data
+
+- Timetable: [gtfs.de](https://gtfs.de) / DELFI e.V., CC BY-SA 4.0, cut and re-encoded
+- Streets, tracks, stops and lines: © [OpenStreetMap](https://www.openstreetmap.org/copyright)
+  contributors, ODbL, extract by [Geofabrik](https://download.geofabrik.de)
+
+The tiles are derived from these and come under the same terms, without any warranty.
