@@ -70,7 +70,9 @@ def crossing(tags):
         return SIGNALS, island
     if not here:
         return None
-    if marks != "no" and (kind in ("uncontrolled", "marked", "zebra") or (marks and kind != "unmarked")):
+    # drivers have to stop at a zebra, not at dashes or a coloured surface
+    zebra = "zebra" in (kind, tags.get("crossing_ref")) or "zebra" in (marks or "")
+    if marks != "no" and (zebra or (marks in (None, "yes") and (kind in ("uncontrolled", "marked") or (marks and kind is None)))):
         return MARKED, island
     return UNMARKED, island
 
