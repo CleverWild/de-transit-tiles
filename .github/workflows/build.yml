@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash  # with pipefail
+
 concurrency:
   group: build
   cancel-in-progress: true
@@ -47,10 +51,12 @@ jobs:
         run: python build/timetable.py feed.zip work && rm feed.zip
       - name: Streets, tracks and stops of the map
         run: |
-          osmium tags-filter --no-progress -o streets.osm.pbf germany.osm.pbf \
+          osmium tags-filter --no-progress -o part.osm.pbf germany.osm.pbf \
             w/highway w/railway nw/public_transport n/highway=bus_stop \
             r/route=bus,trolleybus,train,light_rail,subway,tram,monorail,funicular
           rm germany.osm.pbf
+          # small numbers: the tables for cutting are as long as the highest number
+          osmium renumber --no-progress -o streets.osm.pbf part.osm.pbf && rm part.osm.pbf
           osmium tags-filter --no-progress -o rail.osm.pbf streets.osm.pbf w/railway r/route=train,light_rail,subway,tram,monorail,funicular
           ls -l ./*.pbf
       - name: Blocks

@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grid  # noqa: E402
 
 MARGIN = (0.15, 0.22)  # degrees: what streets.py and shapes.py read around a block, and a little more
-AT_ONCE = 8  # each keeps its own tables in memory
+AT_ONCE = 6  # each keeps its own tables in memory
 EMPTY = 20_000  # bytes: a block of a neighbour country that only touches the border
 
 
