@@ -11,10 +11,11 @@ change their meaning).
 Kinds of an edge (`kind` in the street tiles):
   0 for people on foot   1 steps   2 platform   3 cycleway not signed for people on foot
   4 + 4 * (level - 1) + sidewalk   a road
-     level     1 quiet   2 tertiary   3 secondary   4 primary and larger
+     level     1 quiet   2 tertiary   3 secondary   4 primary and larger   5 smaller than quiet: driveways, tracks
      sidewalk  0 has one   1 unknown   2 has none   3 is a way of its own next to the road
 A sidewalk that is only a tag of its road costs a little more than one that is a way of its own: where
 both lead on, the walk stays on the way for people.
+Side of the sidewalk that is a tag of its road (`side`): 1 left + 2 right, from node a to b; 0 for none or unknown
 Crossing at an end of an edge (`ca`, `cb`): type + 8 * level + 64 * island; 0 for none
   type   1 signals   2 marked (zebra)   3 unmarked crossing place   4 no crossing known here
          5 railway   6 tram
@@ -30,9 +31,12 @@ KINDS = [1.0, 1.0, 1.0, 1.15,
          1.1, 1.15, 1.15, 2.0,
          1.25, 1.4, 2.0, 2.0,
          1.25, 1.4, 2.0, 2.0,
-         1.25, 1.4, 2.0, 2.0]
+         1.25, 1.4, 2.0, 2.0,
+         1.1, 1.15, 1.15, 2.0]
 
 QUIET_ROADS = {"residential", "service", "unclassified", "track", "road"}
+SMALL = {"service", "track"}
+SMALLEST = 5  # among the kinds; to cross them is like crossing a quiet road
 LEVEL = {**{h: 1 for h in QUIET_ROADS}, "tertiary": 2, "secondary": 3, "primary": 4, "trunk": 4, "motorway": 4}
 LEVEL.update({f"{h}_link": n for h, n in list(LEVEL.items()) if n > 1})
 PENALTY = {SIGNALS: (35, 35, 35, 35), MARKED: (5, 5, 10, 20), UNMARKED: (0, 15, 40, 90), UNKNOWN: (0, 25, 70, 160)}
@@ -56,15 +60,15 @@ def penalties():
 
 
 def way(tags, steps, platform):
-    """(kind, level of the road or 0) of a way."""
+    """(kind, level of the road or 0, sides with a sidewalk) of a way."""
     hw = tags.get("highway")
     if steps or platform:
-        return STEPS if steps else PLATFORM, 0
+        return STEPS if steps else PLATFORM, 0, 0
     if hw == "cycleway":
-        return (WAY if tags.get("foot") in ("yes", "designated", "permissive") else CYCLEWAY), 0
+        return (WAY if tags.get("foot") in ("yes", "designated", "permissive") else CYCLEWAY), 0, 0
     level = LEVEL.get(hw, 0)
     if not level:
-        return WAY, 0
+        return WAY, 0, 0
     side = {tags[k] for k in SIDES if k in tags}
     if side & {"both", "left", "right", "yes"}:
         walk = SIDEWALK
@@ -72,7 +76,18 @@ def way(tags, steps, platform):
         walk = SEPARATE
     else:
         walk = NONE if side & {"no", "none"} else UNSAID
-    return ROAD + 4 * (level - 1) + walk, level
+    size = SMALLEST if hw in SMALL else level
+    return ROAD + 4 * (size - 1) + walk, level, sides(tags) if walk == SIDEWALK else 0
+
+
+def sides(tags):
+    has = lambda s: tags.get("sidewalk") in (s, "both", "yes") or "yes" in (tags.get(f"sidewalk:{s}"), tags.get("sidewalk:both"))  # noqa: E731
+    return has("left") + 2 * has("right")
+
+
+def turned(side):
+    """The same for the way in the other direction."""
+    return (side >> 1) + 2 * (side & 1)
 
 
 def crossing(tags):

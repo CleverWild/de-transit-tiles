@@ -14,6 +14,7 @@ python build/timetable.py feed.zip work
 rm feed.zip
 osmium tags-filter --no-progress -o part.osm.pbf germany.osm.pbf \
   w/highway w/railway nw/public_transport n/highway=bus_stop \
+  w/barrier=fence,wall,hedge,guard_rail,retaining_wall,city_wall,jersey_barrier,handrail \
   r/route=bus,trolleybus,train,light_rail,subway,tram,monorail,funicular
 rm germany.osm.pbf
 # small numbers: the tables for cutting are as long as the highest number
