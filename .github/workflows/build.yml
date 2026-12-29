@@ -156,6 +156,8 @@ jobs:
         with: { pattern: part-*, path: work, merge-multiple: true }
       - run: python build/pack.py work site
       - uses: actions/upload-pages-artifact@v3
-        with: { path: site }
+        # one name per attempt: a second try of this job would otherwise find two of them
+        with: { path: site, name: "github-pages-${{ github.run_attempt }}" }
       - uses: actions/deploy-pages@v4
         id: deploy
+        with: { artifact_name: "github-pages-${{ github.run_attempt }}" }
