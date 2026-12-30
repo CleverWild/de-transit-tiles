@@ -15,6 +15,8 @@ it is a detour (longer than DETOUR x the straight distance + SLACK m), and then 
 Output: work/cell/<i>_<j>.l and work/rail/<i>_<j>.l, in the order of the pieces and stops of the .t file:
   hop (per stop: number of the shape to the pattern's next stop + 1, 0 = none)
   hn, hlat, hlon: points of each shape (count; 1e-5 degrees)
+  hs, he: how many metres before and after its first and its last point a train surely reaches when it
+  stands there, 0 = unknown. Known where the track has boards that say where trains stop (Ne 5)
   pk (stops, by position in `pst`, whose place is another one in this line's relation: where one gets
   on this bus), pla, plo (1e-5 degrees), pbay (number of the bay, 0 = none)
   klat, klon (1e-5 degrees): bus platforms in the tile
@@ -50,6 +52,12 @@ BAYS, AROUND = 4, 100.0  # more platforms than that within so many m: a bus stat
 SAME = 12.0  # m: the timetable's place of a stop is that of a platform in OpenStreetMap
 PAIR = 120.0  # m between a stop on the road and its platform in the relation
 ON_LINE = {"rail": 120.0, "road": 25.0}  # m between a stop and the line's own streets
+REACH = 260.0  # m along the track from a stop within which its boards are
+UNIT = 70  # m: a "Kurzzug" is one unit, a "Vollzug" two, a "Langzug" three
+SHORTEST = 40  # m: a train of which nothing is known, but for the lines of these names:
+LENGTHS = [(re.compile(r"S\d"), UNIT), (re.compile(r"(ICE|IC|EC|ECE|EN|NJ|RJX?|TGV|THA|EST|FLX)\d*$"), 150)]
+BESIDE = 25.0  # m from the middle of a track to its platform
+STRAIGHT_ON = 0.9  # cosine: how a track goes on behind a switch
 ROUTES = {"bus": "road", "trolleybus": "road", "train": "rail", "light_rail": "rail", "subway": "rail",
           "tram": "rail", "monorail": "rail", "funicular": "rail"}
 CELL = 150.0
@@ -110,6 +118,49 @@ def platform_no(tags):
         if m:
             return int(m.group(1))
     return 0
+
+
+def train_length(caption):
+    """Metres of the shortest train that stops at a board with this caption, 0 = it does not say."""
+    c = (caption or "").lower()
+    n = [int(x) for x in re.findall(r"(\d+)\s*m\b", c)]
+    if n:
+        return min(n)
+    n = re.search(r"(\d+)[\d\s-]*rs\b", c)  # railcars of 25 m
+    if n:
+        return 25 * int(n[1])
+    return next((k * UNIT for k, x in enumerate(("kurzzug", "vollzug", "langzug"), 1) if x in c), 0)
+
+
+def shortest(line):
+    """Metres that a train of this line has at least."""
+    return next((m for name, m in LENGTHS if name.match(line)), SHORTEST)
+
+
+def read_rail_platforms(pbf, kx, ky):
+    """Points along the edges of all platforms, some metres apart."""
+    import osmium
+    out = []
+    for o in osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.KeyFilter("railway")):
+        if o.is_way() and o.tags.get("railway") in ("platform", "platform_edge"):
+            q = [(n.location.lon * kx, n.location.lat * ky) for n in o.nodes if n.location.valid()]
+            for a, b in zip(q, q[1:]):
+                n = max(1, int(math.dist(a, b) // 5))
+                out += [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(n + 1)]
+    return out
+
+
+def read_boards(pbf):
+    """node -> [(whether it is for trains along the way, metres of the train)]: boards that say where the
+    front of a train stops."""
+    import osmium
+    out = defaultdict(list)
+    for o in osmium.FileProcessor(pbf, osmium.osm.NODE).with_filter(osmium.filter.KeyFilter("railway:signal:stop")):
+        t = o.tags
+        way = t.get("railway:signal:direction")
+        if t.get("railway:signal:stop:deactivated") != "yes" and way in ("forward", "backward"):
+            out[o.id].append((way == "forward", train_length(t.get("railway:signal:stop:caption"))))
+    return out
 
 
 def colour(c):
@@ -229,8 +280,10 @@ class _LineCost:
 class Net:
     """Junction graph of one network; edges keep their full shape in local metres."""
 
-    def __init__(self, ways, kx, ky):
+    def __init__(self, ways, kx, ky, boards=None):
         self.kx, self.ky = kx, ky
+        self.boards = defaultdict(list)  # edge -> [(arc position, along the edge, metres of the train)]
+        self.platforms = None  # tree of points
         use = defaultdict(int)
         for _, _, pts, _ in ways:
             for i, (ref, _, _) in enumerate(pts):
@@ -257,6 +310,13 @@ class Net:
                     ys = [p[1] * ky for p in seg]
                     L = sum(math.hypot(xs[k + 1] - xs[k], ys[k + 1] - ys[k]) for k in range(len(seg) - 1))
                     if L > 0:
+                        if boards:
+                            acc = 0.0
+                            for k, q in enumerate(seg):
+                                if k:
+                                    acc += math.hypot(xs[k] - xs[k - 1], ys[k] - ys[k - 1])
+                                for fwd, m in boards.get(q[0], ()):
+                                    self.boards[len(self.ea)].append((acc, fwd, m))
                         self.ea.append(node(*seg[0]))
                         self.eb.append(node(*seg[-1]))
                         self.elen.append(L)
@@ -267,7 +327,11 @@ class Net:
                         self.gy.append(ys)
                     start = i
         self.adj = [[] for _ in self.nx]  # (edge, forward)
+        self.at = [[] for _ in self.nx]  # edges, whatever their direction
         for ei, (a, b, d) in enumerate(zip(self.ea, self.eb, self.edir)):
+            self.at[a].append(ei)
+            if b != a:
+                self.at[b].append(ei)
             if d >= 0:
                 self.adj[a].append((ei, True))
             if d <= 0:
@@ -335,9 +399,95 @@ class Net:
         pts = [p1] + [(xs[k], ys[k]) for k in range(k1 + 1, k2 + 1)] + [p2]
         return pts if s2 >= s1 else pts[::-1]
 
-    def route(self, a, b, line=None):
-        """Shortest way from near point a to near point b, as (cost, [(x, y)]), or None.
-        `line`: ids of the ways the line runs on; others are used only to bridge gaps."""
+    def track(self, ei, s, fwd, reach):
+        """The track on from arc position s of an edge, for so many metres, straight on at switches:
+        [(edge, along it, metres to where it is entered, arc position there)]."""
+        out, gone = [(ei, fwd, 0.0, s)], (self.elen[ei] - s if fwd else s)
+        while gone < reach and len(out) < 50:
+            v = self.eb[ei] if fwd else self.ea[ei]
+            xs, ys = self.gx[ei], self.gy[ei]
+            a, b = ((-2, -1) if fwd else (1, 0))
+            hx, hy = xs[b] - xs[a], ys[b] - ys[a]
+            best = (STRAIGHT_ON, None)
+            for ej in self.at[v]:
+                for on in (True, False):
+                    if ej == ei or (self.ea[ej] if on else self.eb[ej]) != v:
+                        continue
+                    a, b = (0, 1) if on else (-1, -2)
+                    dx, dy = self.gx[ej][b] - self.gx[ej][a], self.gy[ej][b] - self.gy[ej][a]
+                    n = math.hypot(hx, hy) * math.hypot(dx, dy)
+                    c = (hx * dx + hy * dy) / n if n else 0
+                    if c > best[0]:
+                        best = (c, (ej, on))
+            if not best[1]:
+                break
+            ei, fwd = best[1]
+            out.append((ei, fwd, gone, 0.0 if fwd else self.elen[ei]))
+            gone += self.elen[ei]
+        return out
+
+    def stands(self, ei, s, fwd, least):
+        """Where trains stand that stop at arc position s of an edge and go along it (or against): metres
+        ahead (back: < 0) to the rear and the front of what every one of them covers. None if unknown.
+        least: metres of the shortest one."""
+        trains = []
+        for ahead in (True, False):
+            for ej, on, gone, at in self.track(ei, s, fwd == ahead, REACH):
+                for pos, along, m in self.boards.get(ej, ()):
+                    d = gone + ((pos - at) if on else (at - pos))
+                    if 0 <= d <= REACH and along == (on == ahead):
+                        trains.append((m, d if ahead else -d))
+        if not trains:
+            return None
+        # a board that does not say for which trains it is, is for all that have none of their own
+        rest = max(least, *(m for m, _ in trains))
+        trains = [(m or rest, d - (m or rest), d) for m, d in trains]
+        rear, front = max(t[1] for t in trains), min(t[2] for t in trains)
+        # boards for trains that share no part of the platform: the shortest gets on nowhere else
+        return (rear, front) if front - rear >= SHORTEST / 2 else min(trains)[1:]
+
+    def halt(self, pts, ei, s, fwd, start, least):
+        """Moves one end of a way (points, its edge and arc position there, along the edge) to the middle of
+        the trains that stop there: (points, half their length)."""
+        t = self.stands(ei, s, fwd, least)
+        if not t:
+            return pts, 0
+        moved, half = self.move(pts, ei, s, fwd, start, t)
+        if half and self.platforms:
+            was, now = (self.platforms.query(p[0 if start else -1])[0] for p in (pts, moved))
+            if now > BESIDE >= was:  # boards of something else
+                return pts, 0
+        return moved, half
+
+    def move(self, pts, ei, s, fwd, start, t):
+        half, d = (t[1] - t[0]) / 2, (t[0] + t[1]) / 2
+        out = pts if start else pts[::-1]
+        more = -d if start else d  # metres to add at this end
+        if more > 0:
+            left, add = more, []
+            for ej, on, _, at in self.track(ei, s, fwd != start, more):
+                n = min(left, self.elen[ej] - at if on else at)
+                add += self.sub(ej, at, at + n if on else at - n)
+                left -= n
+                if left <= 0:
+                    break
+            return ((add[::-1] + pts) if start else pts + add), round(half)
+        left = -more
+        if left > sum(map(math.dist, out, out[1:])) / 2:
+            return pts, 0  # as near as that, the stops are not what they seem
+        k = 0
+        while (n := math.dist(out[k], out[k + 1])) < left:
+            left -= n
+            k += 1
+        f = left / n if n else 0
+        cut = [tuple(out[k][x] + f * (out[k + 1][x] - out[k][x]) for x in (0, 1)), *out[k + 1:]]
+        return (cut if start else cut[::-1]), round(half)
+
+    def route(self, a, b, line=None, least=SHORTEST):
+        """Shortest way from near point a to near point b, as (cost, [(x, y)], half the length of the train
+        at its start, at its end; 0 if unknown), or None.
+        `line`: ids of the ways the line runs on; others are used only to bridge gaps. least: metres of
+        the shortest train of the line."""
         cost = self.ecost if line is None else _LineCost(self, line)
         ra = self.snap(a[0], a[1], self.radius, line)
         rb = self.snap(b[0], b[1], self.radius, line)
@@ -397,6 +547,7 @@ class Net:
         if how[0] == "same":
             _, ei, s1, s2 = how
             pts = self.sub(ei, s1, s2)
+            ends = (ei, s1, s2 >= s1), (ei, s2, s2 >= s1)
         else:
             _, v, ej, s2, fwd_end = how
             tail = self.sub(ej, 0.0 if fwd_end else self.elen[ej], s2)
@@ -406,6 +557,7 @@ class Net:
                 if p[0] == "start":
                     _, ei, s1, fwd = p
                     body = self.sub(ei, s1, self.elen[ei] if fwd else 0.0) + body
+                    ends = (ei, s1, fwd), (ej, s2, fwd_end)
                     break
                 _, ei, fwd, u = p
                 xs, ys = self.gx[ei], self.gy[ei]
@@ -416,7 +568,11 @@ class Net:
         L = sum(math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]) for k in range(len(pts) - 1))
         if L > limit:
             return None
-        return best[0], pts
+        if not self.boards:
+            return best[0], pts, 0, 0
+        pts, before = self.halt(pts, *ends[0], True, least)
+        pts, after = self.halt(pts, *ends[1], False, least)
+        return best[0], pts, before, after
 
 
 def main():
@@ -453,7 +609,7 @@ def main():
         f"{len(ways['rail'])} tracks, {len(ways['road'])} roads")
     nets = {}
     for k in ("rail", "road"):
-        nets[k] = Net(ways.pop(k), kx, ky)
+        nets[k] = Net(ways.pop(k), kx, ky, read_boards(pbf) if k == "rail" else None)
         nets[k].radius = SNAP[k]
     rel = {}  # (net, line, a, b) -> on_line()
 
@@ -478,6 +634,8 @@ def main():
                 near[kind(p)].update(q[:2] for q in (*stop[0], stop[1]) if q)
     for k, g in nets.items():
         g.index(near[k], SNAP[k])
+    beside = read_rail_platforms(pbf, kx, ky)
+    nets["rail"].platforms = cKDTree(beside) if beside else None
     log("ready to route")
 
     plats = cKDTree([(p[1] * kx, p[0] * ky) for p in platforms]) if platforms else None
@@ -513,13 +671,15 @@ def main():
     shapes, count = {}, defaultdict(int)
 
     def shape(p, k):
-        """Points (1e-5 degrees) of the hop from stop k of pattern p, None if it stays straight."""
+        """The hop from stop k of pattern p: (points (1e-5 degrees), half the train at its start, at its
+        end), None if it stays straight."""
         nt = kind(p)
         if not nt:
             return None
         a, b = pst[off[p] + k], pst[off[p] + k + 1]
         ref = short[p] if (nt, short[p]) in lines else ""
-        key = (nt, a, b, ref, spot(p, k), spot(p, k + 1))
+        least = shortest(short[p])
+        key = (nt, a, b, ref, spot(p, k), spot(p, k + 1), least)
         if key in shapes:
             return shapes[key]
         g, r = nets[nt], found(p, k)
@@ -527,15 +687,16 @@ def main():
         way = None
         if r:  # the stop, or the relation's where that is off the line (bus stations)
             on = [q if g.snap(*q, ON_LINE[nt], r[0]) else min(z[0], key=lambda v: math.dist(v, q)) for q, z in zip(ends, r[1:3])]
-            way = g.route(*on, r[0])
+            way = g.route(*on, r[0], least)
         elif ref:  # the relation lacks one of the stops, but its streets may pass both
             way = min((w for ways, *_ in lines[nt, ref] if all(g.snap(*q, ON_LINE[nt], ways) for q in ends)
-                       if (w := g.route(*ends, ways))), default=None)
+                       if (w := g.route(*ends, ways, least))), default=None)
         count[nt, "line"] += way is not None
-        way = way or g.route(*ends)
+        way = way or g.route(*ends, None, least)
         pts = None
         if way and len(way[1]) >= 2:
-            pts = tuple((round(q[0] * 1e5), round(q[1] * 1e5)) for q in simplify([(y / ky, x / kx) for x, y in way[1]], SIMPLIFY))
+            pts = tuple((round(q[0] * 1e5), round(q[1] * 1e5)) for q in simplify([(y / ky, x / kx) for x, y in way[1]], SIMPLIFY)), *way[2:]
+            count[nt, "boards"] += (way[2] > 0) + (way[3] > 0)
         count[nt, "hops"] += 1
         count[nt, "routed"] += pts is not None
         shapes[key] = pts
@@ -566,8 +727,9 @@ def main():
             pcol.append(cols.setdefault(col, len(cols)))
         kn = sorted(known.get((i, j), ()))
         blob = tilefile.pack({
-            "hop": ("v", hop), "hn": ("v", [len(x) for x in no]),
-            "hlat": ("d", [q[0] for x in no for q in x]), "hlon": ("d", [q[1] for x in no for q in x]),
+            "hop": ("v", hop), "hn": ("v", [len(x[0]) for x in no]),
+            "hlat": ("d", [q[0] for x in no for q in x[0]]), "hlon": ("d", [q[1] for x in no for q in x[0]]),
+            "hs": ("v", [x[1] for x in no]), "he": ("v", [x[2] for x in no]),
             "pk": ("d", [m[0] for m in moved]), "pla": ("d", [m[1] for m in moved]), "plo": ("d", [m[2] for m in moved]),
             "pbay": ("v", [m[3] for m in moved]), "klat": ("d", [q[0] for q in kn]), "klon": ("d", [q[1] for q in kn]),
             "col": ("s", list(cols)), "pcol": ("v", pcol)})
@@ -577,7 +739,8 @@ def main():
         if done % 20 == 19:
             log(f"  {done + 1} of {len(tiles)} tiles, {len(shapes)} hops")
     for nt in ("rail", "road"):
-        log(f"{nt}: {count[nt, 'routed']} of {count[nt, 'hops']} hops routed, {count[nt, 'line']} along the line's relation")
+        log(f"{nt}: {count[nt, 'routed']} of {count[nt, 'hops']} hops routed, {count[nt, 'line']} along the line's relation, "
+            f"{count[nt, 'boards']} of their ends at boards")
     log(f"{len(tiles)} tiles, {total / 1e6:.2f} MB")
 
 

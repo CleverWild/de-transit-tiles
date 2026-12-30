@@ -16,6 +16,10 @@ in [build/tilefile.py](build/tilefile.py), the contents in [build/pack.py](build
 [build/timetable.py](build/timetable.py), [build/streets.py](build/streets.py) and
 [build/shapes.py](build/shapes.py).
 
+Trains are drawn from and to the middle of where they stand at a platform, as the boards along the
+track say it (Ne 5, with the length of the train where it is given), and `.line` has how far they reach
+from there.
+
 Walks prefer sidewalks and safe crossings. The street tiles say what kind of way each street is and what
 kind of crossing (signals, marked, unmarked, none known; size of the road) is at its ends;
 [build/walking.py](build/walking.py) has the kinds and what they count for, also found under `walk` in
