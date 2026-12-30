@@ -453,10 +453,9 @@ class Net:
         if not t:
             return pts, 0
         moved, half = self.move(pts, ei, s, fwd, start, t)
-        if half and self.platforms:
-            was, now = (self.platforms.query(p[0 if start else -1])[0] for p in (pts, moved))
-            if now > BESIDE >= was:  # boards of something else
-                return pts, 0
+        # without a platform it is of no use to know, or these are boards of something else
+        if not self.platforms or self.platforms.query(moved[0 if start else -1])[0] > BESIDE:
+            return pts, 0
         return moved, half
 
     def move(self, pts, ei, s, fwd, start, t):
