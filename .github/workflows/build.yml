@@ -254,7 +254,11 @@ jobs:
         timeout-minutes: 10
         with: { pattern: part-*, path: work, merge-multiple: true }
       - name: Ways that are still missing
-        run: pip install --quiet scipy numba osmium && bash build/beyond.sh far-road && python build/fill.py work far-road.osm.pbf
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool >/dev/null
+          pip install --quiet scipy numba osmium
+          bash build/beyond.sh far-road
+          python build/fill.py work far-road.osm.pbf
       - run: python build/pack.py work site
       - uses: actions/upload-pages-artifact@v3
         # one name per attempt: a second try of this job would otherwise find two of them

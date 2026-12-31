@@ -84,9 +84,9 @@ BUS_YES = {"yes", "designated", "permissive"}
 LANDUSE_SERVICE_NO = {"parking_aisle", "driveway", "drive-through", "emergency_access"}
 
 
-def net_of(kind, folder):
-    """Where to look for a way that was not found: a tram that has no track is a bus more often than not."""
-    return "road" if kind in ROAD_TYPES or kind == 0 and folder == "cell" else "water" if kind in WATER_TYPES else "rail" if kind in RAIL_TYPES else ""
+def net_of(kind):
+    """Where to look for a way that was not found: a tram or train that has no track is a bus."""
+    return "water" if kind in WATER_TYPES else "" if kind in AIR_TYPES else "road" if kind in ROAD_TYPES | RAIL_TYPES else ""
 
 
 def classify(tags):
@@ -875,7 +875,7 @@ def main():
     for _, _, p, pos, n in pieces:
         for k in range(pos, min(pos + n, off[p + 1] - off[p] - 1)):
             a, b = pst[off[p] + k:off[p] + k + 2]
-            if not trains and shape(p, k) is None and inside(a) and inside(b) and (nt := net_of(ptype[p], folder)) in ("road", "water"):
+            if not trains and shape(p, k) is None and inside(a) and inside(b) and (nt := net_of(ptype[p])) in ("road", "water"):
                 again.add((nt, a, b))
     second = rest.ways(pbf, sorted(again), slat, slon, log)
     tiles = defaultdict(list)
@@ -894,7 +894,7 @@ def main():
             last = off[p + 1] - off[p] - 1
             col = ""
             for k in range(pos, pos + n):
-                pts = (shape(p, k) or second.get((net_of(ptype[p], folder), pst[off[p] + k], pst[off[p] + k + 1])) or up(p, k)) if k < last else None
+                pts = (shape(p, k) or second.get((net_of(ptype[p]), pst[off[p] + k], pst[off[p] + k + 1])) or up(p, k)) if k < last else None
                 hop.append(no.setdefault(pts, len(no)) + 1 if pts else 0)
                 q = spot(p, k)
                 if q:
