@@ -55,7 +55,10 @@ def cut(pbf, parts, lat, lon, folder):
     extracts = []
     for k, hops in enumerate(parts):
         near, wide = rest._squares([x[1:] for x in hops], lat, lon)
-        area = far.squares(near, far.FINE) + far.squares(wide, far.COARSE)
+        # one set of small squares: where polygons lie over each other, osmium takes it for a hole
+        n = [round(c / f) for c, f in zip(far.COARSE, far.FINE)]
+        near |= {(i * n[0] + a, j * n[1] + b) for i, j in wide for a in range(n[0]) for b in range(n[1])}
+        area = far.squares(near, far.FINE)
         extracts.append({"output": f"{k}.osm.pbf", "multipolygon": area})
     config = os.path.join(folder, "config.json")
     for k in range(0, len(extracts), 40):
