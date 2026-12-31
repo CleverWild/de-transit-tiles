@@ -16,6 +16,7 @@ it is a detour (longer than DETOUR x the straight distance + SLACK m), and then 
 Output: work/cell/<i>_<j>.l and work/rail/<i>_<j>.l, in the order of the pieces and stops of the .t file:
   hop (per stop: number of the shape to the pattern's next stop + 1, 0 = none)
   hn, hlat, hlon: points of each shape (count; 1e-5 degrees)
+  hlat6, hlon6: what to add to them for the exact place (1e-6 degrees, -5 to 4)
   hs, he: how many metres before and after its first and its last point a train surely reaches when it
   stands there, 0 = unknown. Known where the track has boards that say where trains stop (Ne 5)
   pk (stops, by position in `pst`, whose place is another one in this line's relation: where one gets
@@ -41,7 +42,7 @@ from streets import simplify  # noqa: E402
 
 MARGIN = (0.12, 0.18)  # degrees of roads read around the block
 R = 6371008.8
-SIMPLIFY = 2.0
+SIMPLIFY = 0.3  # m: as exact as the maps the lines are drawn on, also from close by
 DETOUR, SLACK = 2.5, 800.0
 SNAP = {"rail": 120.0, "road": 70.0}
 SNAP_COST = 10.0  # each metre between stop and way counts this much: a bus stops on the street next to
@@ -313,6 +314,20 @@ class _LineCost:
 
     def __getitem__(self, ei):
         return 1.0 if self.net.way[ei] in self.line else OFF_LINE * self.net.ecost[ei]
+
+
+def drawn(pts):
+    """The points (lat, lon) of a way as they are written: 1e-6 degrees."""
+    return tuple((round(a * 1e6), round(b * 1e6)) for a, b in simplify(pts, SIMPLIFY))
+
+
+def points(ways):
+    """The arrays with the points of some ways."""
+    out = {}
+    for k, name in enumerate(("hlat", "hlon")):
+        out[name] = [(q[k] + 5) // 10 for way in ways for q in way]
+        out[name + "6"] = [(q[k] + 5) % 10 - 5 for way in ways for q in way]
+    return out
 
 
 class Net:
@@ -614,7 +629,7 @@ class Net:
 
 
 def route_rails(g, info, marks, lines, found, net, patterns, at, inside, short, ptype, shortest, kx, ky, log):
-    """pattern -> per hop (points (1e-5 degrees), half the train at its start, at its end) or None."""
+    """pattern -> per hop (points (1e-6 degrees), half the train at its start, at its end) or None."""
     from multiprocessing import get_context
     if not patterns:
         return {}
@@ -706,7 +721,7 @@ def _rail_part(keys):
                 if g.boards:
                     pts, half[0] = g.halt(pts, *start, True, least)
                     pts, half[1] = g.halt(pts, *stop, False, least)
-                q = tuple((round(a * 1e5), round(b * 1e5)) for a, b in simplify([(y / ky, x / kx) for x, y in pts], SIMPLIFY))
+                q = drawn([(y / ky, x / kx) for x, y in pts])
                 done[id(x)] = (q, *half) if len(q) > 1 else None
             shapes.append(done[id(x)])
         out.append((key, shapes))
@@ -833,7 +848,7 @@ def main():
     shapes, count = {}, defaultdict(int)
 
     def shape(p, k):
-        """The hop from stop k of pattern p: (points (1e-5 degrees), half the train at its start, at its
+        """The hop from stop k of pattern p: (points (1e-6 degrees), half the train at its start, at its
         end), None if it stays straight."""
         nt = kind(p)
         if not nt:
@@ -863,7 +878,7 @@ def main():
         way = way or g.route(*ends, None, least)
         pts = None
         if way and len(way[1]) >= 2:
-            pts = tuple((round(q[0] * 1e5), round(q[1] * 1e5)) for q in simplify([(y / ky, x / kx) for x, y in way[1]], SIMPLIFY)), *way[2:]
+            pts = drawn([(y / ky, x / kx) for x, y in way[1]]), *way[2:]
             count[nt, "boards"] += (way[2] > 0) + (way[3] > 0)
         count[nt, "hops"] += 1
         count[nt, "routed"] += pts is not None
@@ -884,7 +899,7 @@ def main():
     known = defaultdict(list)
     for la, lo in platforms:
         known[grid.tile(la, lo, grid.CELL)].append((round(la * 1e5), round(lo * 1e5)))
-    xy = lambda s: (round(slat[s] * 1e5), round(slon[s] * 1e5))  # noqa: E731
+    xy = lambda s: (round(slat[s] * 1e6), round(slon[s] * 1e6))  # noqa: E731
     up = lambda p, k: ((xy(pst[off[p] + k]), xy(pst[off[p] + k + 1])), 0, 0) if ptype[p] in AIR_TYPES else None  # noqa: E731
     total = 0
     os.makedirs(os.path.join(work, folder), exist_ok=True)
@@ -906,7 +921,7 @@ def main():
         kn = sorted(known.get((i, j), ()))
         blob = tilefile.pack({
             "hop": ("v", hop), "hn": ("v", [len(x[0]) for x in no]),
-            "hlat": ("d", [q[0] for x in no for q in x[0]]), "hlon": ("d", [q[1] for x in no for q in x[0]]),
+            **{k: ("v" if k.endswith("6") else "d", v) for k, v in points([x[0] for x in no]).items()},
             "hs": ("v", [x[1] for x in no]), "he": ("v", [x[2] for x in no]),
             "pk": ("d", [m[0] for m in moved]), "pla": ("d", [m[1] for m in moved]), "plo": ("d", [m[2] for m in moved]),
             "pbay": ("v", [m[3] for m in moved]), "klat": ("d", [q[0] for q in kn]), "klon": ("d", [q[1] for q in kn]),

@@ -25,7 +25,7 @@ import rest  # noqa: E402
 import shapes  # noqa: E402
 import tilefile  # noqa: E402
 
-KINDS = {"hop": "v", "hn": "v", "hlat": "d", "hlon": "d", "hs": "v", "he": "v", "pk": "d", "pla": "d", "plo": "d", "pbay": "v",
+KINDS = {"hop": "v", "hn": "v", "hlat": "d", "hlon": "d", "hlat6": "v", "hlon6": "v", "hs": "v", "he": "v", "pk": "d", "pla": "d", "plo": "d", "pbay": "v",
          "klat": "d", "klon": "d", "col": "s", "pcol": "v"}
 
 
@@ -120,9 +120,8 @@ def main():
             if way not in no:
                 no[way] = len(a["hn"]) + 1
                 a["hn"].append(len(way[0]))
-                lats, lons = zip(*way[0])
-                a["hlat"] += lats
-                a["hlon"] += lons
+                for name, v in shapes.points([way[0]]).items():
+                    a[name] += v
                 a["hs"].append(way[1])
                 a["he"].append(way[2])
             a["hop"][k] = no[way]

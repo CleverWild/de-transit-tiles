@@ -4,7 +4,7 @@
     python build/streets.py block.osm.pbf work/ I J
 
 1. Ways people can walk on become a graph whose nodes are junctions and ends; each edge keeps its shape
-   (simplified to ~2 m). Platforms and squares are drawn as outlines; nobody walks around them, so
+   (simplified to ~0.5 m). Platforms and squares are drawn as outlines; nobody walks around them, so
    ways across are added (cross_areas). Sidewalks that are ways of their own are joined to the corners of
    the street next to them (step_over). Pieces with fewer than MIN_COMPONENT junctions are dropped.
 2. Every street tile with a stop in it or next to it is written to work/street/<i>_<j>.bin
@@ -44,7 +44,7 @@ MIN_COMPONENT = 50
 SNAP_MAX = 250.0
 FOOT_MAX = 1000.0
 DETOUR = 1.3
-SIMPLIFY = 2.0
+SIMPLIFY = 0.5  # m: as exact as UNIT, so that a walk bends where the street on the map does
 MARGIN = (0.03, 0.045)  # degrees of streets read around the block
 UNIT = 5  # 1e-6 degrees: about half a metre
 STEP = {1: 11.0, 2: 13.0, 3: 16.0}  # m from the middle of a road to its sidewalk, by level; none on larger ones

@@ -12,7 +12,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import far  # noqa: E402
 import shapes  # noqa: E402
 import tracks  # noqa: E402
-from streets import simplify  # noqa: E402
 
 MAIN = {x + y for x in ("motorway", "trunk", "primary") for y in ("", "_link")}
 LONG = 0.2  # degrees: on shorter hops all roads are read, on longer ones only main roads between the ends
@@ -156,7 +155,7 @@ class Roads(tracks.Tracks):
 
 
 def ways(pbf, hops, lat, lon, log):
-    """{(net, a, b): (points (1e-5 degrees), 0, 0)} for those of [(net, a, b)] that have a way."""
+    """{(net, a, b): (points (1e-6 degrees), 0, 0)} for those of [(net, a, b)] that have a way."""
     out = {}
     if not hops:
         return out
@@ -175,7 +174,7 @@ def ways(pbf, hops, lat, lon, log):
         for x in mine:
             pts = g.between(at(x[1]), at(x[2]))
             if pts:
-                q = tuple((round(a * 1e5), round(b * 1e5)) for a, b in simplify([(y / ky, z / kx) for z, y in pts], shapes.SIMPLIFY))
+                q = shapes.drawn([(y / ky, z / kx) for z, y in pts])
                 if len(q) > 1:
                     out[x] = q, 0, 0
     log(f"{len(out)} of them found")
