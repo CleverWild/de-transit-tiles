@@ -25,6 +25,11 @@ kind of crossing (signals, marked, unmarked, none known; size of the road) is at
 [build/walking.py](build/walking.py) has the kinds and what they count for, also found under `walk` in
 `index.json`. A planner can weigh them differently without new tiles.
 
+Street tiles have the height of every node and walks between stops how much they lead up and down.
+The ground is measured; stairs, ramps, underpasses and bridges, which do not follow it, are fitted to it
+by what the map says of them, such as the number of steps. [build/heights.py](build/heights.py) also has
+how much longer a walk takes for it (`effort`).
+
 ## Build
 
 The map and the timetable are fetched and cut once a week ([build/cut.sh](build/cut.sh)). A change to the
@@ -35,5 +40,7 @@ code starts from the last cut and takes a few minutes, unless it changes the cut
 - Timetable: [gtfs.de](https://gtfs.de) / DELFI e.V., CC BY-SA 4.0, cut and re-encoded
 - Streets, tracks, stops and lines: © [OpenStreetMap](https://www.openstreetmap.org/copyright)
   contributors, ODbL, extract by [Geofabrik](https://download.geofabrik.de)
+- Heights: [Mapterhorn](https://mapterhorn.com/attribution), from the terrain models of the German states
+  (CC BY 4.0, dl-de/by-2-0, dl-de/zero-2-0)
 
 The tiles are derived from these and come under the same terms, without any warranty.

@@ -190,7 +190,7 @@ jobs:
         with: { python-version: "3.13" }
       - name: Tools and map
         run: |
-          pip install --quiet numpy scipy osmium & pip=$!
+          pip install --quiet numpy scipy osmium pillow & pip=$!
           bash build/fetch.sh "$RUN" "map-${BLOCK%_*}" .
           wait $pip
           mv "blocks/$BLOCK.osm.pbf" map.osm.pbf && rm -r blocks
