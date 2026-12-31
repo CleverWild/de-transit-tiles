@@ -7,9 +7,10 @@
 The feed has no shapes, so without this a ride would be drawn as straight lines from stop to stop. In
 the spirit of pfaedle (github.com/ad-freiburg/pfaedle), much simplified: trains, trams and metros go on
 railway tracks; buses on the roads they may drive (one-way streets respected unless open to buses),
-main roads slightly preferred. Where OpenStreetMap has the line itself (a type=route relation per
+main roads slightly preferred. What runs on rails is routed as a whole trip, as switches allow it
+(tracks.py). Where OpenStreetMap has the line itself (a type=route relation per
 direction), the hop keeps to its streets: any other one costs OFF_LINE times as much. Otherwise each
-stop may start or end its hop on any track or road within SNAP m; the shortest such way is kept unless
+bus stop may start or end its hop on any track or road within SNAP m; the shortest such way is kept unless
 it is a detour (longer than DETOUR x the straight distance + SLACK m), and then the hop stays straight.
 
 Output: work/cell/<i>_<j>.l and work/rail/<i>_<j>.l, in the order of the pieces and stops of the .t file:
@@ -35,6 +36,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grid  # noqa: E402
 import tilefile  # noqa: E402
+import tracks  # noqa: E402
 from streets import simplify  # noqa: E402
 
 MARGIN = (0.12, 0.18)  # degrees of roads read around the block
@@ -65,7 +67,12 @@ CELL = 150.0
 RAIL = {"rail", "light_rail", "subway", "tram", "narrow_gauge", "funicular", "monorail"}
 # GTFS route types (basic and extended) that run on rails; buses get roads, others stay straight
 RAIL_TYPES = {0, 1, 2, 5, 7, 12} | set(range(100, 118)) | set(range(400, 406)) | {900, 901, 902, 903, 906, 1400}
+FAR = (34.0, -12.0, 72.0, 42.0)  # where trains from Germany may go, if the map has it
+AIR_TYPES = {6, *range(1300, 1308)}  # cable cars: what is not a hanging railway goes straight indeed
+RAIL_TYPES |= AIR_TYPES
+WATER_TYPES = {4, *range(1000, 1022), 1200}
 ROAD_TYPES = {3, 11} | set(range(200, 210)) | set(range(700, 717)) | {800}
+SERVICE = {"yard": 3.0, "siding": 1.6, "spur": 2.5, "crossover": 1.05}  # what tracks aside count for
 DRIVE = {
     "motorway": 1.0, "motorway_link": 1.0, "trunk": 1.0, "trunk_link": 1.0, "primary": 1.0,
     "primary_link": 1.0, "secondary": 1.0, "secondary_link": 1.0, "tertiary": 1.05, "tertiary_link": 1.05,
@@ -77,12 +84,16 @@ BUS_YES = {"yes", "designated", "permissive"}
 LANDUSE_SERVICE_NO = {"parking_aisle", "driveway", "drive-through", "emergency_access"}
 
 
+def net_of(kind, folder):
+    """Where to look for a way that was not found: a tram that has no track is a bus more often than not."""
+    return "road" if kind in ROAD_TYPES or kind == 0 and folder == "cell" else "water" if kind in WATER_TYPES else "rail" if kind in RAIL_TYPES else ""
+
+
 def classify(tags):
     """(network, cost factor, oneway) of a way; oneway: 0 both, 1 forward only, -1 backward only."""
     rw = tags.get("railway")
     if rw in RAIL:
-        f = 2.0 if tags.get("service") in ("yard", "siding") else 1.0
-        return "rail", f, 0
+        return "rail", 1.0, 0  # more in read_tracks()
     hw = tags.get("highway")
     bus = tags.get("bus") in BUS_YES or tags.get("psv") in BUS_YES
     if hw in DRIVE:
@@ -148,6 +159,29 @@ def read_rail_platforms(pbf, kx, ky):
                 n = max(1, int(math.dist(a, b) // 5))
                 out += [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(n + 1)]
     return out
+
+
+def read_tracks(pbf):
+    """(way -> (kind, what it counts for, 1/-1: the direction it is meant for or 0, whether it may be one of a pair),
+    node -> "switch", "slip" or "cross")."""
+    import osmium
+    info, marks = {}, {}
+    fp = osmium.FileProcessor(pbf, osmium.osm.NODE | osmium.osm.WAY).with_filter(osmium.filter.KeyFilter("railway"))
+    for o in fp:
+        t, kind = o.tags, o.tags.get("railway")
+        if o.is_node():
+            if kind == "switch":
+                marks[o.id] = "slip" if "slip" in t.get("railway:switch", "") else "switch"
+            elif kind in ("railway_crossing", "tram_crossing"):
+                marks[o.id] = "slip" if "slip" in t.get("railway:switch", "") else "cross"
+        elif kind in RAIL:
+            service, usage = t.get("service"), t.get("usage")
+            f = SERVICE.get(service, 1.0) * (2.5 if usage in ("industrial", "military", "freight") else 1.0)
+            way = {"forward": 1, "backward": -1}.get(t.get("railway:preferred_direction"), 0)
+            if t.get("oneway") == "yes" and kind in ("tram", "light_rail"):
+                way = 1
+            info[o.id] = kind, f, way, not service and usage != "industrial"
+    return info, marks
 
 
 def read_boards(pbf):
@@ -289,13 +323,14 @@ class Net:
             for i, (ref, _, _) in enumerate(pts):
                 use[ref] += 2 if i in (0, len(pts) - 1) else 1
         node_of = {}
-        self.nx, self.ny = [], []
+        self.nx, self.ny, self.ref = [], [], []
 
         def node(ref, lat, lon):
             if ref not in node_of:
                 node_of[ref] = len(self.nx)
                 self.nx.append(lon * kx)
                 self.ny.append(lat * ky)
+                self.ref.append(ref)
             return node_of[ref]
 
         self.ea, self.eb, self.elen, self.ecost, self.edir = [], [], [], [], []
@@ -358,8 +393,8 @@ class Net:
                             grid[(i, j)].append((ei, k))
         self.grid = grid
 
-    def snap(self, x, y, radius, line=None):
-        """Up to MAX_CAND (edge, arc position, distance), nearest first, one per edge (of the line)."""
+    def snap(self, x, y, radius, line=None, most=MAX_CAND):
+        """Up to `most` (edge, arc position, distance), nearest first, one per edge (of the line)."""
         best = {}
         r = int(math.ceil(radius / CELL))
         cx, cy = int(x // CELL), int(y // CELL)
@@ -378,7 +413,7 @@ class Net:
                         s = sum(math.hypot(xs[q + 1] - xs[q], ys[q + 1] - ys[q]) for q in range(k)) + t * math.sqrt(L2)
                         best[ei] = (s, d)
         c = sorted(((ei, s, d) for ei, (s, d) in best.items()), key=lambda v: v[2])
-        return c[:MAX_CAND]
+        return c[:most]
 
     def sub(self, ei, s1, s2):
         """Shape of edge ei between arc positions s1 and s2 (reversed if s2 < s1)."""
@@ -574,7 +609,110 @@ class Net:
         return best[0], pts, before, after
 
 
+def route_rails(g, info, marks, lines, found, net, patterns, at, inside, short, ptype, shortest, kx, ky, log):
+    """pattern -> per hop (points (1e-5 degrees), half the train at its start, at its end) or None."""
+    from multiprocessing import get_context
+    if not patterns:
+        return {}
+    way = tracks.Tracks(g, info, marks)
+    log(f"{len(g.ea)} pieces of track, side known by the map for {way.sided[1]}, by the track next to it for {way.sided[0]}")
+    off, pst, parent = net["pat_off"].tolist(), net["pat_stops"].tolist(), net["parent"].tolist()
+    # where the stops of a station have places of their own, they are those of the platforms
+    spots = defaultdict(set)
+    for s in {s for p in patterns for s in pst[off[p]:off[p + 1]]}:
+        spots[parent[s]].add(at(s))
+    sure = lambda s: parent[s] >= 0 and len(spots[parent[s]]) > 1  # noqa: E731
+    alike = defaultdict(list)  # the same stops by the same line
+    for p in patterns:
+        alike[short[p], tracks.class_of(ptype[p]), tuple(pst[off[p]:off[p + 1]])].append(p)
+    groups = defaultdict(list)  # of the same line in one process: they share most hops
+    for key in alike:
+        groups[key[:2]].append(key)
+    parts = [ks[i:i + 60] for ks in groups.values() for i in range(0, len(ks), 60)]
+    parts.sort(key=len, reverse=True)
+    _job.update(g=g, way=way, lines=lines, found=found, alike=alike, at=at, inside=inside, sure=sure, shortest=shortest, kx=kx, ky=ky)
+    out = {}
+    with get_context("fork").Pool(os.cpu_count()) as pool:
+        for n, part in enumerate(pool.imap_unordered(_rail_part, parts)):
+            for key, hops in part:
+                for p in alike[key]:
+                    out[p] = hops
+            if n % 200 == 199:
+                log(f"  {n + 1} of {len(parts)} parts of the trips on rails")
+    return out
+
+
+_job = {}
+
+
+def _rail_part(keys):
+    g, way, at, kx, ky = (_job[x] for x in ("g", "way", "at", "kx", "ky"))
+    flags, done, out = {}, {}, []
+    none = np.zeros(len(g.ea) + 1, np.uint8)
+
+    def flag(name, ways):
+        if name not in flags:
+            f = none.copy()
+            es = [e for w in ways for e in way.no.get(w, ())]
+            f[es] = 1
+            f[-1] = len(es) > 0
+            flags[name] = f
+        return name, flags[name]
+
+    for key in keys:
+        line, cls, stops = key
+        p = _job["alike"][key][0]
+        rels = _job["lines"].get(("rail", line), [])
+        hop = [_job["found"](p, k) for k in range(len(stops) - 1)] if rels else [None] * (len(stops) - 1)
+        named = defaultdict(int)  # the relation most hops are along
+        for r in hop:
+            if r:
+                named[id(r[0])] += 1
+        most = max(named, key=named.get) if named else None
+        use = []
+        for k, r in enumerate(hop):
+            if r and id(r[0]) != most:
+                r = on_line([x for x in rels if id(x[0]) == most], at(stops[k]), at(stops[k + 1])) or r
+            if r:
+                use.append(flag(id(r[0]), r[0]))
+            elif rels:  # none calls at both, but the tracks of the line may lead there
+                every = flag("all", set().union(*(x[0] for x in rels)))
+                near = all(any(every[1][e] for e, _, _ in way.around(s, *at(s), cls, _job["sure"](s))) for s in stops[k:k + 2])
+                use.append(every if near else ("", none))
+            else:
+                use.append(("", none))
+        hops, k = [None] * (len(stops) - 1), 0
+        while k < len(stops):
+            end = k
+            while end < len(stops) and _job["inside"](stops[end]):
+                end += 1
+            if end - k > 1:
+                part = [(s, *at(s), _job["sure"](s)) for s in stops[k:end]]
+                hops[k:end - 1] = tracks.chain(way, part, [((line, n), f) for n, f in use[k:end - 1]], cls)
+            k = max(end, k + 1)
+        least = _job["shortest"](line)
+        shapes = []
+        for x in hops:
+            if x is None:
+                shapes.append(None)
+                continue
+            if id(x) not in done:
+                pts, start, stop = x
+                half = [0, 0]
+                if g.boards:
+                    pts, half[0] = g.halt(pts, *start, True, least)
+                    pts, half[1] = g.halt(pts, *stop, False, least)
+                q = tuple((round(a * 1e5), round(b * 1e5)) for a, b in simplify([(y / ky, x / kx) for x, y in pts], SIMPLIFY))
+                done[id(x)] = (q, *half) if len(q) > 1 else None
+            shapes.append(done[id(x)])
+        out.append((key, shapes))
+    way.costs.clear()  # of this line only
+    way.ways.clear()
+    return out
+
+
 def main():
+    import rest
     from scipy.spatial import cKDTree
     pbf, work = sys.argv[1:3]
     t0 = time.time()
@@ -584,7 +722,7 @@ def main():
     short, ptype = [norm(x) for x in net["pat_short"].tolist()], net["pat_type"].tolist()
     trains = sys.argv[3] == "rail"
     if trains:
-        box = grid.AREA
+        box = FAR if len(sys.argv) > 4 else grid.AREA
         mine = np.flatnonzero(net["piece_layer"] == 1)
     else:
         bi, bj = int(sys.argv[3]), int(sys.argv[4])
@@ -593,10 +731,13 @@ def main():
         n = round(grid.BLOCK[0] / grid.CELL[0])
         mine = np.flatnonzero((net["piece_layer"] == 0) & (net["piece_ti"] // n == bi) & (net["piece_tj"] // n == bj))
     folder = "rail" if trains else "cell"
+    inside = lambda s: box[0] <= slat[s] < box[2] and box[1] <= slon[s] < box[3]  # noqa: E731
     ky = math.radians(1) * R
-    kx = ky * math.cos(math.radians((box[0] + box[2]) / 2))
+    kx = ky * math.cos(math.radians((grid.AREA[0] + grid.AREA[2]) / 2 if trains else (box[0] + box[2]) / 2))
     at = lambda s: (slon[s] * kx, slat[s] * ky)  # noqa: E731
-    kind = lambda p: "rail" if ptype[p] in RAIL_TYPES else "road" if ptype[p] in ROAD_TYPES else None  # noqa: E731
+    rails = lambda p: ptype[p] in RAIL_TYPES  # noqa: E731
+    buses = set()  # patterns that the timetable has on rails where there are none
+    kind = lambda p: "rail" if rails(p) and p not in buses else "road" if p in buses or ptype[p] in ROAD_TYPES else None  # noqa: E731
     pieces = [(int(net["piece_ti"][k]), int(net["piece_tj"][k]), int(net["piece_pid"][k]), int(net["piece_pos"][k]), int(net["piece_len"][k])) for k in mine]
     if not pieces:
         return log("nothing here")
@@ -610,6 +751,26 @@ def main():
     for k in ("rail", "road"):
         nets[k] = Net(ways.pop(k), kx, ky, read_boards(pbf) if k == "rail" else None)
         nets[k].radius = SNAP[k]
+    beside = read_rail_platforms(pbf, kx, ky)
+    nets["rail"].platforms = cKDTree(beside) if beside else None
+    mine_of = sorted({p for _, _, p, _, _ in pieces if rails(p)})
+    nets["rail"].index({at(s) for p in mine_of for s in pst[off[p]:off[p + 1]] if inside(s)}, tracks.NEAR[1])
+    if not trains:
+        fits = {}
+
+        def track_at(s, cls):
+            if (s, cls) not in fits:
+                fits[s, cls] = any(info[nets["rail"].way[e]][0] in tracks.CLASSES[cls] for e, _, _ in nets["rail"].snap(*at(s), tracks.NEAR[0], most=40))
+            return fits[s, cls]
+
+        info, marks = read_tracks(pbf)
+        for p in mine_of:
+            has = [track_at(s, tracks.class_of(ptype[p])) for s in pst[off[p]:off[p + 1]] if inside(s)]
+            if has and sum(has) < len(has) / 2:
+                buses.add(p)
+        log(f"{len(buses)} of {len(mine_of)} patterns on rails are buses")
+    else:
+        info, marks = read_tracks(pbf)
     rel = {}  # (net, line, a, b) -> on_line()
 
     def found(p, k):
@@ -631,10 +792,8 @@ def main():
             near[kind(p)].update((at(pst[off[p] + k]), at(pst[off[p] + k + 1])))
             for stop in r[1:3] if r else ():
                 near[kind(p)].update(q[:2] for q in (*stop[0], stop[1]) if q)
-    for k, g in nets.items():
-        g.index(near[k], SNAP[k])
-    beside = read_rail_platforms(pbf, kx, ky)
-    nets["rail"].platforms = cKDTree(beside) if beside else None
+    nets["road"].index(near["road"], SNAP["road"])
+    on_rails = route_rails(nets["rail"], info, marks, lines, found, net, [p for p in mine_of if p not in buses], at, inside, short, ptype, shortest, kx, ky, log)
     log("ready to route")
 
     plats = cKDTree([(p[1] * kx, p[0] * ky) for p in platforms]) if platforms else None
@@ -675,6 +834,12 @@ def main():
         nt = kind(p)
         if not nt:
             return None
+        if nt == "rail":
+            pts = on_rails[p][k]
+            count[nt, "hops"] += 1
+            count[nt, "routed"] += pts is not None
+            count[nt, "boards"] += pts is not None and (pts[1] > 0) + (pts[2] > 0)
+            return pts
         a, b = pst[off[p] + k], pst[off[p] + k + 1]
         ref = short[p] if (nt, short[p]) in lines else ""
         least = shortest(short[p])
@@ -701,12 +866,22 @@ def main():
         shapes[key] = pts
         return pts
 
+    # once more with all that can be, where nothing was found and the map has both ends
+    again = set()
+    for _, _, p, pos, n in pieces:
+        for k in range(pos, min(pos + n, off[p + 1] - off[p] - 1)):
+            a, b = pst[off[p] + k:off[p] + k + 2]
+            if not trains and shape(p, k) is None and inside(a) and inside(b) and (nt := net_of(ptype[p], folder)) in ("road", "water"):
+                again.add((nt, a, b))
+    second = rest.ways(pbf, sorted(again), slat, slon, log)
     tiles = defaultdict(list)
     for i, j, p, pos, n in pieces:
         tiles[i, j].append((p, pos, n))
     known = defaultdict(list)
     for la, lo in platforms:
         known[grid.tile(la, lo, grid.CELL)].append((round(la * 1e5), round(lo * 1e5)))
+    xy = lambda s: (round(slat[s] * 1e5), round(slon[s] * 1e5))  # noqa: E731
+    up = lambda p, k: ((xy(pst[off[p] + k]), xy(pst[off[p] + k + 1])), 0, 0) if ptype[p] in AIR_TYPES else None  # noqa: E731
     total = 0
     os.makedirs(os.path.join(work, folder), exist_ok=True)
     for done, ((i, j), ps) in enumerate(sorted(tiles.items())):
@@ -715,7 +890,7 @@ def main():
             last = off[p + 1] - off[p] - 1
             col = ""
             for k in range(pos, pos + n):
-                pts = shape(p, k) if k < last else None
+                pts = (shape(p, k) or second.get((net_of(ptype[p], folder), pst[off[p] + k], pst[off[p] + k + 1])) or up(p, k)) if k < last else None
                 hop.append(no.setdefault(pts, len(no)) + 1 if pts else 0)
                 q = spot(p, k)
                 if q:

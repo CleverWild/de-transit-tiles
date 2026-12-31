@@ -20,6 +20,12 @@ Trains are drawn from and to the middle of where they stand at a platform, as th
 track say it (Ne 5, with the length of the train where it is given), and `.line` has how far they reach
 from there.
 
+The way of a train is looked for on directed pieces of track over its whole trip
+([build/tracks.py](build/tracks.py)): at a switch it goes on along either branch, never from one branch to
+the other; at a crossing it goes straight on, unless there is a slip. It leaves a stop on the track it came
+on, and keeps to the side of the line that trains use there. Buses and ships for which nothing is found get a
+second look with less strict rules ([build/rest.py](build/rest.py)). Cable cars do go straight.
+
 Walks prefer sidewalks and safe crossings. The street tiles say what kind of way each street is and what
 kind of crossing (signals, marked, unmarked, none known; size of the road) is at its ends;
 [build/walking.py](build/walking.py) has the kinds and what they count for, also found under `walk` in
@@ -35,11 +41,17 @@ how much longer a walk takes for it (`effort`).
 The map and the timetable are fetched and cut once a week ([build/cut.sh](build/cut.sh)). A change to the
 code starts from the last cut and takes a few minutes, unless it changes the cutting itself.
 
+Lines go further than Germany. Tracks, main roads and ferries beyond, where the timetable needs them, come
+from a map that is cut every other month ([build/europe.sh](build/europe.sh), its own workflow), as that
+takes the map of all Europe. [build/fill.py](build/fill.py) uses it for what is still missing in the end and
+says how much stays without a way.
+
 ## Data
 
 - Timetable: [gtfs.de](https://gtfs.de) / DELFI e.V., CC BY-SA 4.0, cut and re-encoded
 - Streets, tracks, stops and lines: © [OpenStreetMap](https://www.openstreetmap.org/copyright)
-  contributors, ODbL, extract by [Geofabrik](https://download.geofabrik.de)
+  contributors, ODbL, extracts by [Geofabrik](https://download.geofabrik.de),
+  that of Europe from the mirror of [GWDG](https://ftp.gwdg.de/pub/misc/openstreetmap/)
 - Heights: [Mapterhorn](https://mapterhorn.com/attribution), from the terrain models of the German states
   (CC BY 4.0, dl-de/by-2-0, dl-de/zero-2-0)
 

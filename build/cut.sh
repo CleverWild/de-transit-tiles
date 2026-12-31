@@ -17,10 +17,10 @@ osmium tags-filter --no-progress -o part.osm.pbf germany.osm.pbf \
   w/barrier=fence,wall,hedge,guard_rail,retaining_wall,city_wall,jersey_barrier,handrail \
   r/route=bus,trolleybus,train,light_rail,subway,tram,monorail,funicular
 rm germany.osm.pbf
+osmium tags-filter --no-progress -o rail.osm.pbf part.osm.pbf w/railway r/route=train,light_rail,subway,tram,monorail,funicular
 # small numbers: the tables for cutting are as long as the highest number
 osmium renumber --no-progress -o streets.osm.pbf part.osm.pbf
 rm part.osm.pbf
-osmium tags-filter --no-progress -o rail.osm.pbf streets.osm.pbf w/railway r/route=train,light_rail,subway,tram,monorail,funicular
 python build/blocks.py work streets.osm.pbf blocks > names.json
 cat names.json
 ls -l ./*.pbf

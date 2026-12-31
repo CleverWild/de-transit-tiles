@@ -2,8 +2,9 @@
 #   earlier looks for a cut that can be used again: from the same code, at most a week old
 #   cut     timetable tiles; the map of Germany, reduced to streets, tracks and stops, cut into blocks
 #   block   per block: street tiles, walks between stops, ways of buses and trams
-#   trains  ways of the trains, over the whole country at once
-#   publish everything together
+#   trains  ways of the trains, over the whole country and beyond at once
+#   publish everything together, with ways for what leaves its block or the country
+# The map beyond Germany is from europe.yml.
 name: build
 
 on:
@@ -190,7 +191,7 @@ jobs:
         with: { python-version: "3.13" }
       - name: Tools and map
         run: |
-          pip install --quiet numpy scipy osmium pillow & pip=$!
+          pip install --quiet numpy scipy numba osmium pillow & pip=$!
           bash build/fetch.sh "$RUN" "map-${BLOCK%_*}" .
           wait $pip
           mv "blocks/$BLOCK.osm.pbf" map.osm.pbf && rm -r blocks
@@ -214,8 +215,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.13" }
-      - run: pip install --quiet numpy scipy osmium && bash build/fetch.sh "$RUN" map-rail .
-      - run: python build/shapes.py rail.osm.pbf work rail | tail -n 20 && rm work/net.npz
+      - name: Tools and map
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool >/dev/null
+          pip install --quiet numpy scipy numba osmium
+          bash build/fetch.sh "$RUN" map-rail .
+          bash build/beyond.sh far-rail
+          # of what both have, the newer one
+          osmium merge --no-progress -o both.osm.pbf rail.osm.pbf far-rail.osm.pbf
+          osmium time-filter --no-progress -o one.osm.pbf both.osm.pbf
+          osmium renumber --no-progress -o map.osm.pbf one.osm.pbf
+          rm both.osm.pbf one.osm.pbf rail.osm.pbf far-rail.osm.pbf
+      - run: python build/shapes.py map.osm.pbf work rail far | tail -n 20 && rm work/net.npz
       - uses: actions/upload-artifact@v4
         with: { name: part-trains, path: work, retention-days: 1, overwrite: true }
 
@@ -242,6 +253,8 @@ jobs:
       - uses: actions/download-artifact@v4
         timeout-minutes: 10
         with: { pattern: part-*, path: work, merge-multiple: true }
+      - name: Ways that are still missing
+        run: pip install --quiet scipy numba osmium && bash build/beyond.sh far-road && python build/fill.py work far-road.osm.pbf
       - run: python build/pack.py work site
       - uses: actions/upload-pages-artifact@v3
         # one name per attempt: a second try of this job would otherwise find two of them
