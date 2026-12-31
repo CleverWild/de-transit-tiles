@@ -39,14 +39,17 @@ def _squares(hops, lat, lon):
     return near, far.along(wide, lat, lon)
 
 
-def read(pbf, hops, lat, lon):
-    """{"road": [(factor, oneway, points, way)], "water": …} around the hops."""
+def read(maps, hops, lat, lon):
+    """{"road": [(factor, oneway, points, way)], "water": …} around the hops, from one map or several."""
     import osmium
     near, wide = _squares(hops, lat, lon)
     (h, w), (ch, cw) = far.FINE, far.COARSE
-    out = {"road": [], "water": []}
-    fp = osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.EntityFilter(osmium.osm.WAY))
-    for o in fp.with_filter(osmium.filter.KeyFilter("highway", "route")):
+    out, had = {"road": [], "water": []}, set()
+    ways_of = lambda pbf: osmium.FileProcessor(pbf).with_locations().with_filter(  # noqa: E731
+        osmium.filter.EntityFilter(osmium.osm.WAY)).with_filter(osmium.filter.KeyFilter("highway", "route"))
+    for o in (o for pbf in ([maps] if isinstance(maps, str) else maps) for o in ways_of(pbf)):
+        if o.id in had:
+            continue
         t = o.tags
         hw, ferry = t.get("highway"), t.get("route") == "ferry"
         if not ferry and hw not in shapes.DRIVE and hw not in OTHER:
@@ -58,6 +61,7 @@ def read(pbf, hops, lat, lon):
         pts = [(n.ref, n.location.lat, n.location.lon) for n in o.nodes if n.location.valid()]
         if len(pts) < 2:
             continue
+        had.add(o.id)
         if ferry:
             out["water"].append((1.0, 0, pts, o.id))
             if t.get("motor_vehicle") != "no" and t.get("foot") != "only":

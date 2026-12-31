@@ -30,7 +30,7 @@ KINDS = {"hop": "v", "hn": "v", "hlat": "d", "hlon": "d", "hs": "v", "he": "v", 
 
 
 PART = 2.0, 3.0  # degrees: hops whose middle is in the same square are looked for together, long ones
-FAR_PART = 6.0, 9.0  # in larger ones
+FAR_PART = 3.0, 4.5  # in larger ones
 ROADS = "motorway,trunk,primary,secondary,tertiary,motorway_link,trunk_link,primary_link,secondary_link,tertiary_link," \
     "unclassified,residential,living_street,service,road,busway,bus_guideway,pedestrian,track"
 
@@ -46,32 +46,30 @@ def parts_of(hops, lat, lon):
 
 
 def cut(pbf, parts, lat, lon, folder):
-    """A map for each part."""
+    """Two maps for each part: all roads where stops are, main roads between them."""
     osmium = lambda *a: subprocess.run(["osmium", *a, "--no-progress", "--overwrite"], check=True)  # noqa: E731
-    road, small = os.path.join(folder, "road.osm.pbf"), os.path.join(folder, "small.osm.pbf")
+    road, small, main_ = (os.path.join(folder, x + ".osm.pbf") for x in ("road", "small", "main"))
     osmium("tags-filter", "-o", road, pbf, f"w/highway={ROADS}", "w/route=ferry")
     osmium("renumber", "-o", small, road)  # the tables for cutting are as long as the highest number
     os.remove(road)
-    extracts = []
-    for k, hops in enumerate(parts):
-        near, wide = rest._squares([x[1:] for x in hops], lat, lon)
-        # one set of small squares: where polygons lie over each other, osmium takes it for a hole
-        n = [round(c / f) for c, f in zip(far.COARSE, far.FINE)]
-        near |= {(i * n[0] + a, j * n[1] + b) for i, j in wide for a in range(n[0]) for b in range(n[1])}
-        area = far.squares(near, far.FINE)
-        extracts.append({"output": f"{k}.osm.pbf", "multipolygon": area})
+    osmium("tags-filter", "-o", main_, small, "w/highway=" + ",".join(sorted(rest.MAIN)))
+    squares = [rest._squares([x[1:] for x in hops], lat, lon) for hops in parts]
     config = os.path.join(folder, "config.json")
-    for k in range(0, len(extracts), 40):
-        with open(config, "w") as f:
-            json.dump({"directory": folder, "extracts": extracts[k:k + 40]}, f)
-        osmium("extract", "-s", "complete_ways", "-c", config, small)
-    os.remove(small)
+    for source, which, size in ((small, 0, far.FINE), (main_, 1, far.COARSE)):
+        extracts = [{"output": f"{k}_{which}.osm.pbf", "multipolygon": far.squares(x[which], size)} for k, x in enumerate(squares) if x[which]]
+        for k in range(0, len(extracts), 40):
+            with open(config, "w") as f:
+                json.dump({"directory": folder, "extracts": extracts[k:k + 40]}, f)
+            osmium("extract", "-s", "complete_ways", "-c", config, source)
+        os.remove(source)
+    return [[p for which in (0, 1) if os.path.exists(p := os.path.join(folder, f"{k}_{which}.osm.pbf"))] for k in range(len(parts))]
 
 
 def look(args):
-    pbf, hops, lat, lon = args
-    out = rest.ways(pbf, hops, lat, lon, lambda *x: None)
-    os.remove(pbf)
+    maps, hops, lat, lon = args
+    out = rest.ways(maps, hops, lat, lon, lambda *x: None)
+    for p in maps:
+        os.remove(p)
     return out
 
 
@@ -102,12 +100,12 @@ def main():
     log(f"{sum(map(len, missing.values()))} of {hops} hops have no way")
     parts, found = parts_of(sorted(x for x in missing if x[0]), lat, lon), {}
     with tempfile.TemporaryDirectory(dir=work) as folder:
-        cut(pbf, parts, lat, lon, folder)
-        maps = [os.path.join(folder, f"{k}.osm.pbf") for k in range(len(parts))]
-        log(f"{len(maps)} parts of the map, {sum(map(os.path.getsize, maps)) / 1e6:.0f} MB, the largest {max(map(os.path.getsize, maps), default=0) / 1e6:.0f}")
+        maps = cut(pbf, parts, lat, lon, folder)
+        size = lambda ps: sum(map(os.path.getsize, ps))  # noqa: E731
+        log(f"{len(maps)} parts of the map, {sum(map(size, maps)) / 1e6:.0f} MB, the largest {max(map(size, maps), default=0) / 1e6:.0f}")
         # the large ones first; a new process for each gives the memory back
-        todo = sorted(((m, x, lat, lon) for m, x in zip(maps, parts)), key=lambda t: -os.path.getsize(t[0]))
-        with ProcessPoolExecutor(3, mp_context=get_context("spawn"), max_tasks_per_child=1) as pool:
+        todo = sorted(((m, x, lat, lon) for m, x in zip(maps, parts)), key=lambda t: -size(t[0]))
+        with ProcessPoolExecutor(2, mp_context=get_context("spawn"), max_tasks_per_child=1) as pool:
             for more in pool.map(look, todo):
                 found.update(more)
     log(f"{len(found)} of {sum(map(len, parts))} different ones found")
