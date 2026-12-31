@@ -1,0 +1,36 @@
+# The map beyond Germany for lines that go there (build/europe.sh), used by the build until there is a newer one.
+name: europe
+
+on:
+  push:
+    branches: [main]
+    paths: [build/europe.sh, build/far.py, .github/workflows/europe.yml]
+  schedule:
+    - cron: "17 2 3 */2 *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: europe
+  cancel-in-progress: true
+
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - name: Tools
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool >/dev/null
+          pip install --quiet numpy pandas
+      - run: bash build/europe.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: far-rail, path: far-rail.osm.pbf, retention-days: 90, compression-level: 0 }
+      - uses: actions/upload-artifact@v4
+        with: { name: far-road, path: far-road.osm.pbf, retention-days: 90, compression-level: 0 }
