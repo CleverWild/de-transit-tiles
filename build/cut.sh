@@ -5,7 +5,8 @@ set -euo pipefail
 
 get() { curl -fsSL --retry 6 --retry-delay 10 --retry-all-errors --speed-limit 200000 --speed-time 60 -o "$1" "$2"; }
 get feed.zip https://download.gtfs.de/germany/free/latest.zip & feed=$!
-get germany.osm.pbf https://download.geofabrik.de/europe/germany-latest.osm.pbf & map=$!
+{ get germany.osm.pbf https://download.geofabrik.de/europe/germany-latest.osm.pbf ||
+  get germany.osm.pbf https://ftp.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/germany-latest.osm.pbf; } & map=$!
 wait $feed
 wait $map
 ls -l feed.zip germany.osm.pbf
