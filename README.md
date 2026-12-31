@@ -31,6 +31,9 @@ kind of crossing (signals, marked, unmarked, none known; size of the road) is at
 [build/walking.py](build/walking.py) has the kinds and what they count for, also found under `walk` in
 `index.json`. A planner can weigh them differently without new tiles.
 
+Platforms and squares can be walked across, also those that the map has as an outline with holes for
+stairs ([build/rings.py](build/rings.py)).
+
 Street tiles have the height of every node and walks between stops how much they lead up and down.
 The ground is measured; stairs, ramps, underpasses and bridges, which do not follow it, are fitted to it
 by what the map says of them, such as the number of steps. [build/heights.py](build/heights.py) also has

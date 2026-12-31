@@ -151,13 +151,17 @@ def shortest(line):
 def read_rail_platforms(pbf, kx, ky):
     """Points along the edges of all platforms, some metres apart."""
     import osmium
-    out = []
+    import rings
+    lines = [ring for _, parts in rings.read(pbf, {"railway": {"platform"}})[0] for ring in parts[:1]]
     for o in osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.KeyFilter("railway")):
         if o.is_way() and o.tags.get("railway") in ("platform", "platform_edge"):
-            q = [(n.location.lon * kx, n.location.lat * ky) for n in o.nodes if n.location.valid()]
-            for a, b in zip(q, q[1:]):
-                n = max(1, int(math.dist(a, b) // 5))
-                out += [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(n + 1)]
+            lines.append([(n.ref, n.location.lat, n.location.lon) for n in o.nodes if n.location.valid()])
+    out = []
+    for line in lines:
+        q = [(x * kx, y * ky) for _, y, x in line]
+        for a, b in zip(q, q[1:]):
+            n = max(1, int(math.dist(a, b) // 5))
+            out += [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(n + 1)]
     return out
 
 

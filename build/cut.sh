@@ -16,9 +16,10 @@ rm feed.zip
 osmium tags-filter --no-progress -o part.osm.pbf germany.osm.pbf \
   w/highway w/railway nw/public_transport n/highway=bus_stop \
   w/barrier=fence,wall,hedge,guard_rail,retaining_wall,city_wall,jersey_barrier,handrail \
+  r/railway=platform r/public_transport=platform r/highway=pedestrian,footway,platform \
   r/route=bus,trolleybus,train,light_rail,subway,tram,monorail,funicular
 rm germany.osm.pbf
-osmium tags-filter --no-progress -o rail.osm.pbf part.osm.pbf w/railway r/route=train,light_rail,subway,tram,monorail,funicular
+osmium tags-filter --no-progress -o rail.osm.pbf part.osm.pbf w/railway r/railway=platform r/route=train,light_rail,subway,tram,monorail,funicular
 # small numbers: the tables for cutting are as long as the highest number
 osmium renumber --no-progress -o streets.osm.pbf part.osm.pbf
 rm part.osm.pbf

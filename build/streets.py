@@ -37,6 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import grid  # noqa: E402
 import heights  # noqa: E402
 import tilefile  # noqa: E402
+import rings  # noqa: E402
 import walking  # noqa: E402
 
 MIN_COMPONENT = 50
@@ -77,6 +78,10 @@ def walkable(tags):
     return False
 
 
+def is_platform(tags):
+    return "platform" in (tags.get("railway"), tags.get("public_transport"), tags.get("highway"))
+
+
 def dist(lat1, lon1, lat2, lon2):
     x = math.radians(lon2 - lon1) * math.cos(math.radians((lat1 + lat2) / 2))
     y = math.radians(lat2 - lat1)
@@ -114,12 +119,14 @@ def simplify(pts, tol):
 
 
 def read_ways(pbf, bbox):
-    """[((kind, level, side), points, is an area)] of the walkable ways, for each its layer, what nobody
+    """[((kind, level, side), points, area)] of the walkable ways (area: False, or what the rings of one have
+    in common), for each its layer, what nobody
     walks through [(points, layer)], where roads are crossed, and for each way whether it leads up or down
     by itself (heights.lift)."""
     import osmium
     s, w, n, e = bbox
     ways, layers, closed_off, roads, crossings, lifts = [], [], [], [], walking.Crossings(), []
+    areas, alone = rings.read(pbf)
     fp = osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.KeyFilter("highway", "railway", "public_transport", "barrier"))
     for o in fp:
         if o.is_node():
@@ -148,15 +155,21 @@ def read_ways(pbf, bbox):
             roads.append((pts, level))
         else:
             crossings.across([p[0] for p in pts], tags)
-        if not walk:
-            continue
-        platform = "platform" in (tags.get("railway"), tags.get("public_transport"), tags.get("highway"))
+        if not walk or (o.id in alone and pts[0][0] == pts[-1][0] and is_platform(tags)):
+            continue  # or it comes with its relation
+        platform = is_platform(tags)
         closed = len(pts) > 3 and pts[0][0] == pts[-1][0]
-        ways.append((walking.way(tags, tags.get("highway") == "steps", platform), pts, closed and (platform or tags.get("area") == "yes")))
+        ways.append((walking.way(tags, tags.get("highway") == "steps", platform), pts, f"w{o.id}" if closed and (platform or tags.get("area") == "yes") else False))
         layers.append(None if ways[-1][2] else layer)
         whole = sum(dist(*p[1:], *q[1:]) for p, q in zip(pts, pts[1:]))
         up = None if ways[-1][2] or platform else heights.lift(tags, whole)
         lifts.append(up and (up, "tunnel" if layer[1] else "bridge" if layer[2] else "", whole))
+    for k, (tags, parts) in enumerate(areas):
+        if walkable(tags) and any(s <= p[1] <= n and w <= p[2] <= e for p in parts[0]):
+            for ring in parts:
+                ways.append((walking.way(tags, False, is_platform(tags)), ring, f"r{k}"))
+                layers.append(None)
+                lifts.append(None)
     for pts, level in roads:
         crossings.road(pts, level, dist)
     return ways, layers, closed_off, crossings, lifts
@@ -257,80 +270,89 @@ def step_over(ways, layers, closed_off):
 
 
 def cross_areas(ways):
-    """Ways across platforms and squares, which OSM draws as an outline: from every entrance (a node
-    shared with another way) straight to the opposite side, and to every other entrance in sight.
-    Without them a walk from the stairs to the far edge of a platform goes around its end."""
-    use = defaultdict(int)
-    for _, pts, _ in ways:
+    """Ways across platforms and squares, which OSM draws as an outline, some with holes: from every entrance
+    (a node shared with another way) straight to the opposite side, and to every other entrance in sight;
+    from the corners of holes to the outline. Without them a walk from the stairs to the far edge of a
+    platform goes around its end."""
+    use, areas = defaultdict(int), defaultdict(list)
+    for w, (_, pts, area) in enumerate(ways):
         for ref in {p[0] for p in pts}:
             use[ref] += 1
-    out, extra, fresh = [], [], 0
-    for kind, pts, area in ways:
-        out.append((kind, pts))
-        doors = [i for i in range(len(pts) - 1) if use[pts[i][0]] > 1] if area else []
+        if area:
+            areas[area].append(w)
+    out, extra, fresh = [(kind, pts) for kind, pts, _ in ways], [], 0
+    for members in areas.values():
+        kind, rings_ = ways[members[0]][0], [ways[w][1] for w in members]
+        doors = [(r, i) for r, pts in enumerate(rings_) for i in range(len(pts) - 1) if use[pts[i][0]] > 1]
         if not doors:
             continue
+        o = rings_[0][0]
         ky = math.radians(1) * R
-        kx = ky * math.cos(math.radians(pts[0][1]))
-        xy = [((p[2] - pts[0][2]) * kx, (p[1] - pts[0][1]) * ky) for p in pts]
-        n = len(xy) - 1
-        cum = [0.0]
-        for p, q in zip(xy, xy[1:]):
-            cum.append(cum[-1] + math.hypot(q[0] - p[0], q[1] - p[1]))
+        kx = ky * math.cos(math.radians(o[1]))
+        xy = [[((p[2] - o[2]) * kx, (p[1] - o[1]) * ky) for p in pts] for pts in rings_]
+        walls = [(a, b) for line in xy for a, b in zip(line, line[1:])]
+        cum = []
+        for line in xy:
+            cum.append([0.0])
+            for p, q in zip(line, line[1:]):
+                cum[-1].append(cum[-1][-1] + math.hypot(q[0] - p[0], q[1] - p[1]))
 
         def inside(p, q):
             """Does the straight line p-q stay in the area?"""
             for f in (0.1, 0.3, 0.5, 0.7, 0.9):
                 x, y = p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])
                 odd = False
-                for (x1, y1), (x2, y2) in zip(xy, xy[1:]):
+                for (x1, y1), (x2, y2) in walls:
                     if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
                         odd = not odd
                 if not odd:
                     return False
             side = lambda a, b, c: (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])  # noqa: E731
             return not any(side(p, q, a) * side(p, q, b) < -1e-6 and side(a, b, p) * side(a, b, q) < -1e-6
-                           for a, b in zip(xy, xy[1:]))
+                           for a, b in walls)
 
-        def around(s, t):
+        def around(r, s, t):
             d = abs(s - t)
-            return min(d, cum[-1] - d)
+            return min(d, cum[r][-1] - d)
 
-        cuts = defaultdict(list)  # segment -> [(t, node)]
-        for i in doors:
-            p, best = xy[i], None
-            for k in range(n):
-                (x1, y1), (x2, y2) = xy[k], xy[k + 1]
-                dx, dy = x2 - x1, y2 - y1
-                l2 = dx * dx + dy * dy
-                t = max(0.0, min(1.0, ((p[0] - x1) * dx + (p[1] - y1) * dy) / l2)) if l2 else 0.0
-                q = (x1 + t * dx, y1 + t * dy)
-                d = math.hypot(q[0] - p[0], q[1] - p[1])
-                # the other side, not the same side a little further on
-                if d < 0.5 or (best and d >= best[0]) or around(cum[i], cum[k] + t * math.sqrt(l2)) < 3 * d:
-                    continue
-                if inside(p, q):
-                    best = (d, k, t)
+        cuts = defaultdict(list)  # ring, segment -> [(t, node)]
+        corners = [(r, i) for r in range(1, len(xy)) for i in range(len(xy[r]) - 1)]
+        for r, i in dict.fromkeys(doors + corners):
+            p, best = xy[r][i], None
+            for u in range(len(xy)) if (r == 0) else (0,):
+                for k, ((x1, y1), (x2, y2)) in enumerate(zip(xy[u], xy[u][1:])):
+                    dx, dy = x2 - x1, y2 - y1
+                    l2 = dx * dx + dy * dy
+                    t = max(0.0, min(1.0, ((p[0] - x1) * dx + (p[1] - y1) * dy) / l2)) if l2 else 0.0
+                    q = (x1 + t * dx, y1 + t * dy)
+                    d = math.hypot(q[0] - p[0], q[1] - p[1])
+                    # the other side, not the same side a little further on
+                    if d < 0.5 or (best and d >= best[0]) or u == r and around(r, cum[r][i], cum[r][k] + t * math.sqrt(l2)) < 3 * d:
+                        continue
+                    if inside(p, q):
+                        best = (d, u, k, t)
             if best:
-                _, k, t = best
+                _, u, k, t = best
                 if t in (0.0, 1.0):
-                    to = pts[k + int(t)]
+                    to = rings_[u][k + int(t)]
                 else:
                     fresh += 1
-                    a, b = pts[k], pts[k + 1]
+                    a, b = rings_[u][k], rings_[u][k + 1]
                     to = (-fresh, a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2]))
-                    cuts[k].append((t, to))
-                extra.append((kind, [pts[i], to]))
+                    cuts[u, k].append((t, to))
+                extra.append((kind, [rings_[r][i], to]))
         if len(doors) <= MAX_DOORS:
-            for x, i in enumerate(doors):
-                for j in doors[x + 1:]:
-                    d = math.hypot(xy[i][0] - xy[j][0], xy[i][1] - xy[j][1])
-                    if d > 0.5 and around(cum[i], cum[j]) > d * 1.05 and inside(xy[i], xy[j]):
-                        extra.append((kind, [pts[i], pts[j]]))
-        ring = []
-        for k in range(n):
-            ring += [pts[k], *(c[1] for c in sorted(cuts[k]))]
-        out[-1] = (kind, ring + [pts[-1]])
+            for x, (r, i) in enumerate(doors):
+                for u, j in doors[x + 1:]:
+                    p, q = xy[r][i], xy[u][j]
+                    d = math.hypot(p[0] - q[0], p[1] - q[1])
+                    if d > 0.5 and (u != r or around(r, cum[r][i], cum[r][j]) > d * 1.05) and inside(p, q):
+                        extra.append((kind, [rings_[r][i], rings_[u][j]]))
+        for r, w in enumerate(members):
+            ring, pts = [], rings_[r]
+            for k in range(len(pts) - 1):
+                ring += [pts[k], *(c[1] for c in sorted(cuts[r, k]))]
+            out[w] = (kind, ring + [pts[-1]])
     print(f"areas: {len(extra)} ways across", flush=True)
     return out + extra
 
