@@ -31,6 +31,9 @@ kind of crossing (signals, marked, unmarked, none known; size of the road) is at
 [build/walking.py](build/walking.py) has the kinds and what they count for, also found under `walk` in
 `index.json`. A planner can weigh them differently without new tiles.
 
+They also say where a way leads underground, on a bridge or through a building
+([build/where.py](build/where.py)).
+
 Platforms and squares can be walked across, also those that the map has as an outline with holes for
 stairs ([build/rings.py](build/rings.py)).
 

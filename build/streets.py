@@ -15,6 +15,7 @@
      and crossings at its ends (walking.py)
      nh: height of a node, over: how much more than the difference between its ends an edge climbs, the
      same both ways, 0.1 m (heights.py)
+     where: underground, on a bridge or in a building (where.py); missing in tiles where nothing is
      gn, glat, glon: points between the two ends (count; each as the difference to the one before,
      the first to node ea)
 3. Walks along the streets between stops at most FOOT_MAX m apart, by the way people prefer
@@ -39,6 +40,7 @@ import heights  # noqa: E402
 import tilefile  # noqa: E402
 import rings  # noqa: E402
 import walking  # noqa: E402
+import where  # noqa: E402
 
 MIN_COMPONENT = 50
 SNAP_MAX = 250.0
@@ -119,13 +121,14 @@ def simplify(pts, tol):
 
 
 def read_ways(pbf, bbox):
-    """[((kind, level, side), points, area)] of the walkable ways (area: False, or what the rings of one have
+    """[((kind, level, side, where), points, area)] of the walkable ways (area: False, or what the rings of one have
     in common), for each its layer, what nobody
     walks through [(points, layer)], where roads are crossed, and for each way whether it leads up or down
     by itself (heights.lift)."""
     import osmium
     s, w, n, e = bbox
     ways, layers, closed_off, roads, crossings, lifts = [], [], [], [], walking.Crossings(), []
+    tracks, platforms = where.Tracks(dist), []  # [(way, tags, points)]
     areas, alone = rings.read(pbf)
     fp = osmium.FileProcessor(pbf).with_locations().with_filter(osmium.filter.KeyFilter("highway", "railway", "public_transport", "barrier"))
     for o in fp:
@@ -147,6 +150,7 @@ def read_ways(pbf, bbox):
         if len(pts) < 2 or not any(s <= p[1] <= n and w <= p[2] <= e for p in pts):
             continue
         layer = tags.get("layer", "0"), "tunnel" in tags, "bridge" in tags
+        tracks.add(tags, pts)
         if not walk:
             closed_off.append((pts, layer))
             if not level:
@@ -159,7 +163,9 @@ def read_ways(pbf, bbox):
             continue  # or it comes with its relation
         platform = is_platform(tags)
         closed = len(pts) > 3 and pts[0][0] == pts[-1][0]
-        ways.append((walking.way(tags, tags.get("highway") == "steps", platform), pts, f"w{o.id}" if closed and (platform or tags.get("area") == "yes") else False))
+        if platform:
+            platforms.append((len(ways), tags, pts))
+        ways.append(((*walking.way(tags, tags.get("highway") == "steps", platform), where.of(tags)), pts, f"w{o.id}" if closed and (platform or tags.get("area") == "yes") else False))
         layers.append(None if ways[-1][2] else layer)
         whole = sum(dist(*p[1:], *q[1:]) for p, q in zip(pts, pts[1:]))
         up = None if ways[-1][2] or platform else heights.lift(tags, whole)
@@ -167,9 +173,13 @@ def read_ways(pbf, bbox):
     for k, (tags, parts) in enumerate(areas):
         if walkable(tags) and any(s <= p[1] <= n and w <= p[2] <= e for p in parts[0]):
             for ring in parts:
-                ways.append((walking.way(tags, False, is_platform(tags)), ring, f"r{k}"))
+                if is_platform(tags):
+                    platforms.append((len(ways), tags, parts[0]))
+                ways.append(((*walking.way(tags, False, is_platform(tags)), where.of(tags)), ring, f"r{k}"))
                 layers.append(None)
                 lifts.append(None)
+    for w, tags, pts in platforms:  # now that all tracks are known
+        ways[w] = (*ways[w][0][:3], where.of(tags, True, tracks.tunnel(tags, pts))), *ways[w][1:]
     for pts, level in roads:
         crossings.road(pts, level, dist)
     return ways, layers, closed_off, crossings, lifts
@@ -185,7 +195,7 @@ def step_over(ways, layers, closed_off):
         for i, p in enumerate(pts):
             use[p[0]] += 2 if i in (0, len(pts) - 1) else 1
     corners = []
-    for w, ((kind, level, _), pts, _) in enumerate(ways):
+    for w, ((kind, level, *_), pts, _) in enumerate(ways):
         if level in STEP and layers[w] and kind < walking.ROAD + 4 * (walking.SMALLEST - 1):
             corners += [(w, i) for i, p in enumerate(pts) if use[p[0]] > (2 if i in (0, len(pts) - 1) else 1)]
     if not corners:
@@ -201,7 +211,7 @@ def step_over(ways, layers, closed_off):
     cuts, extra, done, fresh = defaultdict(list), [], set(), 0
     side = lambda a, b, c: (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])  # noqa: E731
     for w, i in corners:
-        (_, level, _), pts, _ = ways[w]
+        (_, level, *_), pts, _ = ways[w]
         o = pts[i]
         ky = math.radians(1) * R
         kx = ky * math.cos(math.radians(o[1]))
@@ -258,7 +268,7 @@ def step_over(ways, layers, closed_off):
                 fresh += 1
                 to = (f"step{fresh}", a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2]))
                 cuts[v].append((k, t, to))
-            extra.append(((walking.WAY, 0, 0), [o, to], False))
+            extra.append(((walking.WAY, 0, 0, where.STREET), [o, to], False))
     for v, new in cuts.items():
         kind, pts, area = ways[v]
         out = []
@@ -358,7 +368,7 @@ def cross_areas(ways):
 
 
 def junctions(ways, crossings, lifts):
-    """Nodes (lat, lon) and edges (a, b, length, kind, points, crossing at a, at b, side, what the map
+    """Nodes (lat, lon) and edges (a, b, length, kind, points, crossing at a, at b, side, where, what the map
     says of how it leads up or down) of the ways."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
@@ -374,7 +384,7 @@ def junctions(ways, crossings, lifts):
             nodes.append((lat, lon))
         return node_of[ref]
 
-    for w, ((kind, level, side), pts) in enumerate(ways):
+    for w, ((kind, level, side, place), pts) in enumerate(ways):
         start = 0
         over = [crossings.of(p[0], level) for p in pts]
         for i in range(1, len(pts)):
@@ -383,7 +393,7 @@ def junctions(ways, crossings, lifts):
                 a, b = node(*seg[0]), node(*seg[-1])
                 length = sum(dist(*p[1:], *q[1:]) for p, q in zip(seg, seg[1:]))
                 if length > 0:
-                    edges.append((a, b, length, kind, simplify([p[1:] for p in seg], SIMPLIFY), over[start], over[i], side, lifts[w] if w < len(lifts) else None))
+                    edges.append((a, b, length, kind, simplify([p[1:] for p in seg], SIMPLIFY), over[start], over[i], side, place, lifts[w] if w < len(lifts) else None))
                 start = i
     if not edges:
         return [], []
@@ -407,18 +417,19 @@ def write_tiles(nodes, edges, wanted, folder, height, extra):
     os.makedirs(folder, exist_ok=True)
     total = 0
     for (i, j), mine in tiles.items():
-        shapes = set()  # by place: ways drawn twice are one
+        shapes = {}  # by place: ways drawn twice are one, with what one of them says of where it leads
         for n in mine:
-            a, b, _, kind, pts, ca, cb, side, _ = edges[n]
+            a, b, _, kind, pts, ca, cb, side, place, _ = edges[n]
             more = round(10 * extra[n])
             g = (at[a], *(q(p) for p in pts[1:-1]), at[b])
             g = tuple(p for k, p in enumerate(g) if k == 0 or p != g[k - 1])
             if len(g) > 1:
-                shapes.add(min((g, kind, ca, cb, side, more), (g[::-1], kind, cb, ca, walking.turned(side), more)))
+                shape = min((g, kind, ca, cb, side, more), (g[::-1], kind, cb, ca, walking.turned(side), more))
+                shapes[shape] = min(shapes.get(shape) or place, place or shapes.get(shape, place))
         order = sorted({p for g, *_ in shapes for p in (g[0], g[-1])}, key=lambda p: (p[0] // 50, p[1], p[0]))
         no = {p: k for k, p in enumerate(order)}
-        es = sorted((no[g[0]], no[g[-1]], kind, g, ca, cb, side, more) if no[g[0]] <= no[g[-1]] else (no[g[-1]], no[g[0]], kind, g[::-1], cb, ca, walking.turned(side), more)
-                    for g, kind, ca, cb, side, more in shapes)
+        es = sorted((no[g[0]], no[g[-1]], kind, g, ca, cb, side, more, place) if no[g[0]] <= no[g[-1]] else (no[g[-1]], no[g[0]], kind, g[::-1], cb, ca, walking.turned(side), more, place)
+                    for (g, kind, ca, cb, side, more), place in shapes.items())
         if not es:
             continue
         blob = tilefile.pack({
@@ -426,6 +437,7 @@ def write_tiles(nodes, edges, wanted, folder, height, extra):
             "nh": ("d", [high[p] for p in order]), "over": ("v", [e[7] for e in es]),
             "ea": ("d", [e[0] for e in es]), "eb": ("v", [e[1] - e[0] for e in es]), "kind": ("b", [e[2] for e in es]),
             "ca": ("b", [e[4] for e in es]), "cb": ("b", [e[5] for e in es]), "side": ("b", [e[6] for e in es]),
+            **({"where": ("b", [e[8] for e in es])} if any(e[8] for e in es) else {}),
             "gn": ("v", [len(e[3]) - 2 for e in es]),
             "glat": ("v", [y[0] - x[0] for e in es for x, y in zip(e[3], e[3][1:-1])]),
             "glon": ("v", [y[1] - x[1] for e in es for x, y in zip(e[3], e[3][1:-1])])}, unit=UNIT)
